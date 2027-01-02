@@ -23,7 +23,6 @@
 import {
   Box,
   Container,
-  Markdown,
   ScrollView,
   Text,
   TuiAltScreen,
@@ -52,12 +51,9 @@ import {
   dispatchMouseEvent,
   type AltScreenSearchMatch,
   type AltScreenSearchSegment,
-  type RowSelectionMeta,
-  wrapTextWithAnsiWithSelection,
 } from '@xmoon76/pi-tui'
 import {
   layoutSelectionRowsForText,
-  legacySelectionRowsForText,
   prefixedSelectionRows,
 } from './tui/components/transcript/selection-provenance.ts'
 import { claimProcessTuiSlot, releaseProcessTuiSlot } from './tui/process-slot.ts'
@@ -78,9 +74,6 @@ import type { WorktreeController } from './app/worktree/controller.ts'
 import {
   parseTimelineReceipt,
   timelineActionDisplay,
-  timelineFoldedPreview,
-  timelineReceiptBodyLines,
-  timelineReceiptDelta,
 } from './tui/timeline/receipt-presentation.ts'
 import type { TimelineController } from './app/timeline/controller.ts'
 // The generic overlay frame now lives in the TUI component layer; the stable
@@ -88,12 +81,10 @@ import type { TimelineController } from './app/timeline/controller.ts'
 export { Frame } from './tui/components/frame.ts'
 import { WelcomeCard } from './tui/components/welcome-card.ts'
 import {
-  BulletedComponent,
   DELIVERED_FILES_FOLDED_LIMIT,
   DeliveredFilesComponent,
   FocusLivePaddingComponent,
   Spacer,
-  ThinkingCompactComponent,
   TranscriptGutterComponent,
   UserBubbleComponent,
   transcriptContentWidth,
@@ -126,19 +117,14 @@ import type { ImageAttachmentRefLike } from './domain/media/types.ts'
 import type { DeliveredFilesSnapshot } from './domain/deliverables/catalog.ts'
 import { DraftImagePreview, DRAFT_PREVIEW_COMPACT_WIDTH, DRAFT_PREVIEW_MAX_ROWS, type DraftPreviewRemoveHit } from './tui/components/media/draft-image-preview.ts'
 import { selectDraftImageOccurrences, type DraftImageOccurrence } from './client/media/image/placeholder.ts'
-import { FileAttachmentComponent } from './tui/components/media/file-attachment.ts'
 import {
   currentPalette,
   editorTheme,
   hexPaint,
-  HOST_MARKDOWN_OPTIONS,
-  markdownTheme,
   setTheme,
 } from './tui/theme/runtime.ts'
 import { darkColors, lightColors, type ColorPalette } from './domain/display/theme.ts'
 import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environment.ts'
-import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
-import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
 import { DISABLE_FOCUS_REPORTING, ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
 import type {
   SessionHubHandle,
@@ -154,15 +140,12 @@ import type { StatusStore } from './domain/status/store.ts'
 import type { DisplayState, DisplayPreset, DisplayPresetApplyResult } from './domain/display/preset.ts'
 import { displayPolicyFor } from './tui/transcript/display-policy.ts'
 import { renderViewerSubjectBarLine } from './tui/presentation/viewer-subject-bar.ts'
-import {
-  stripActionCardFences,
-} from './tui/presentation/action-cards.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type {
   ActionCardView,
 } from '@deepseek-ai/dsh-action-cards/types'
 import { sanitizedPhysicalLine } from './tui/presentation/lines.ts'
-import { sanitizeDisplayLog, sanitizeDisplayText } from './tui/presentation/terminal-text.ts'
+import { sanitizeDisplayText } from './tui/presentation/terminal-text.ts'
 import { formatApprovalMarkdown, formatQuestionMarkdown } from './tui/presentation/interaction-markdown.ts'
 import { isDisplayPresetAvailable, isFocusDisplayPreset } from './domain/display/preset.ts'
 import type { AccessStatus, ActivityStatus, CompositionStatus, RunPhase, StatusPatch, StatusSnapshot, UsageStatus, WorkspaceStatus } from './domain/status/types.ts'
@@ -183,38 +166,11 @@ import type { FooterCommandConfig } from './domain/footer/command-config.ts'
 import type { FooterCustomCommandItemSettings } from './domain/footer/custom-items.ts'
 import { isViewerAccessInteractive, resolveViewerAccess } from './domain/task/browser.ts'
 import { viewerAccessHint } from './app/surface/task-presentation.ts'
-import type { FileDiff } from '@deepseek-ai/dsh-tools'
 import {
-  firstLine,
-  parseCallPreview,
-  parseReadEnvelopes,
-  parseWriteEnvelope,
-  parseSkillEnvelope,
-  parseImageEnvelope,
-  readFoldedPreview,
-  writeFoldedPreview,
-  skillFoldedPreview,
-  imageFoldedPreview,
   relativizeToCwd,
-  foldedCallPreview,
-  genericRawInputLines,
-  subagentModelDisplay,
-  resultTextLines,
-  askAnswersSummary,
-  askAnswersLines,
-  goalResultSummary,
-  goalResultLines,
-  GOAL_TOOL_NAMES,
-  foldedResultSummaryFor,
-  FOLDED_JSON_RESULT_TOOLS,
-  compactToolPresentation,
-  compactToolExpandedLines,
   isCompactActionTool,
-  systemContextBody,
-  toolCardHeader,
   toolIconSemantic,
   toolTitle,
-  webCardLines,
   type ToolPresenter,
 } from './tui/transcript/tool-presentation.ts'
 import {
@@ -224,10 +180,6 @@ import {
   type TranscriptSearchScope,
 } from './tui/interaction/transcript-search.ts'
 export type { TranscriptSearchCoverage, TranscriptSearchScope } from './tui/interaction/transcript-search.ts'
-import { CompactTextPreview } from './tui/components/transcript/compact-text-preview.ts'
-import { ChartBody } from './tui/components/transcript/chart-body.ts'
-import { VisualAssistantBody, VisualAssistantDisposalFrame } from './tui/components/transcript/visual-assistant-body.ts'
-import type { VisualFigureOptions } from './tui/components/transcript/visual-figure.ts'
 import {
   createNativeKittyGraphics,
   type ImageGraphics,
@@ -240,15 +192,7 @@ import { createZellijNegotiatedGraphics } from './tui/graphics/zellij-sixel.ts'
 import { effectiveImageProtocol } from './tui/graphics/image-capability.ts'
 import { imageProtocolPreference, type ImageProtocolPreference } from './tui/graphics/image-protocol-preference.ts'
 import { TmuxGraphicsRevokedError } from './tui/graphics/kitty-terminal.ts'
-import { SvgThumbnail } from './tui/components/media/svg-thumbnail.ts'
-import { MAX_IMAGE_ROWS } from './tui/components/media/image-thumbnail.ts'
-import { visualParts, visualPartsForStatus } from './domain/visual/visual-facts.ts'
-import { humanFacingVisualResult, type PublishedVisual } from './domain/visual/publication.ts'
-import { assistantVisualPresentation, assistantVisualPresentationRevision } from './domain/visual/presentation.ts'
-import { planVisualPlacement, type VisualPiece } from './domain/visual/placement.ts'
-import { isVisualToolName, PRESENT_VISUAL_TOOL_NAME } from './domain/visual/tools.ts'
-import { chartDisplayTitle, chartTextRows } from './domain/visual/chart.ts'
-import { authorizeSvg, svgDetailRows } from './domain/visual/svg.ts'
+import { assistantVisualPresentation } from './domain/visual/presentation.ts'
 import type { SvgRasterLoader } from './client/media/svg/raster-loader.ts'
 import { longMessageDisclosureWindow } from './tui/transcript/long-message-disclosure.ts'
 import { HistoryPanel } from './tui/panels/history-panel.ts'
@@ -262,11 +206,10 @@ import { SaveLocationPrompt, SaveLocationFrame, type SaveLocationDeps, type Save
 export type { QuestionFlowDraft } from './tui/interaction/question.ts'
 export type { SaveLocationResult } from './tui/interaction/save-location.ts'
 import { createInstalledAutocompleteProvider } from './tui/interaction/autocomplete/installed-provider.ts'
-import { assistantPresentationRevision, PTC_MAX_DEPTH, recentTurnThreshold, textWithAttachmentMarkers, transcriptSearchMatchKey, transcriptSearchSourceKey, type AssistantDisplayBlock, subCallDisplayStatus, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, type WorkflowMemberView, type WorkflowRunStatus, workflowPhaseKey, workflowReadablePhase } from './transcript.ts'
+import { recentTurnThreshold, transcriptSearchMatchKey, transcriptSearchSourceKey, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, type WorkflowMemberView, type WorkflowRunStatus, workflowPhaseKey } from './transcript.ts'
 import type { UserShellPresentationPlacement, UserShellSubmissionState } from './app/submission/user-shell.ts'
 import { eligibleFinalAssistant } from './domain/transcript/final-assistant.ts'
-import { isPtcImageContext } from './domain/transcript/context-semantics.ts'
-import { classifyTranscriptMessage, isSurfacedInteractionTool, isSurfacedContext, transcriptTurnOf } from './domain/transcript/semantics.ts'
+import { classifyTranscriptMessage, isSurfacedInteractionTool, transcriptTurnOf } from './domain/transcript/semantics.ts'
 import {
   SearchHighlightComponent,
   buildSourceGeometry,
@@ -292,11 +235,7 @@ import {
   type PhysicalRect,
 } from './tui/components/transcript/search-viewport.ts'
 import {
-  workflowCountsText,
   workflowPhasePresentations,
-  workflowRunSummaryText,
-  workflowRunViewAllVisible,
-  workflowStatusCounts,
   type WorkflowPhasePresentation,
 } from './tui/transcript/workflow-presentation.ts'
 import {
@@ -306,7 +245,6 @@ import {
   type WorkflowPhaseDisclosureState,
   type WorkflowRunDisclosureState,
 } from './tui/transcript/workflow-disclosure.ts'
-import { finalizedBlockFallbackText, openOpaqueBlockFallbackText } from './domain/transcript/content-blocks.ts'
 import { latestLine } from './domain/transcript/text.ts'
 import { rawSourceRangeForNormalizedMatch } from './domain/transcript/search.ts'
 import { fileAttachmentSummary } from './domain/media/file-summary.ts'
@@ -327,8 +265,7 @@ import { CompactWorkComponent } from './tui/components/transcript/compact-work.t
 import { summarizeWorkSpan, type CompactWorkSummary } from './tui/transcript/work-summary.ts'
 import { activityClockOf, resolveWorkLifetimes, type ActivityClock } from './tui/transcript/activity-clock.ts'
 import { ContextClusterComponent } from './tui/components/transcript/context-cluster.ts'
-import { clusterAdjacentAmbientContext, contextPresentationKind, type ContextCluster } from './tui/transcript/context-structure.ts'
-import { NoticeContextRow, RecallContextRow, RelayContextRow } from './tui/components/transcript/context-row.ts'
+import { clusterAdjacentAmbientContext, type ContextCluster } from './tui/transcript/context-structure.ts'
 import { agentContextSenderName, type SenderLabelLookup } from './tui/components/transcript/agent-context-title.ts'
 import { PendingContextComponent } from './tui/components/transcript/pending-context.ts'
 // TS8-E: the pending-input presentation DTOs are an application-facing
@@ -366,6 +303,11 @@ import { OverlayBroker } from './tui/interaction/overlay-broker.ts'
 import { HostedOverlayRegistry, type OverlayMountHost } from './tui/surface/kernel/hosted-overlay-registry.ts'
 import { WorkspaceLeaseHost } from './tui/surface/kernel/workspace-lease-host.ts'
 import {
+  TranscriptMessageRenderer,
+  type TranscriptRendererHost,
+  type VisualAssistantBody,
+} from './tui/surface/transcript/index.ts'
+import {
   ActionCardsHost,
   DockOverlaysHost,
   MediaViewersHost,
@@ -388,7 +330,7 @@ import { compileView } from './extension/internal/component-compiler.ts'
 import { AdvancedOverlayComponent } from './extension/internal/advanced-overlay.ts'
 import { UnstableMountedComponentAdapter } from './extension/internal/unstable-mount.ts'
 import { normalizeInputEvent } from './extension/internal/input-events.ts'
-import type { DisplaySubjectSnapshot, ExtensionView, MessagePresentationSnapshot, ToolPresentationSnapshot, TuiKeybindingRegistrySnapshot } from './extension/public-types.ts'
+import type { DisplaySubjectSnapshot, MessagePresentationSnapshot, ToolPresentationSnapshot, TuiKeybindingRegistrySnapshot } from './extension/public-types.ts'
 import type {
   CompanionPanelFullscreenLease,
   CompanionPanelFullscreenOverlaySpec,
@@ -518,32 +460,21 @@ import {
 } from './tui/app/transcript-components.ts'
 import {
   COMPACTION_PROGRESS_FRAMES,
-  DIFF_PREVIEW_LINES,
   FOCUS_ANCHOR_TOP_PADDING,
-  FOLDED_COMMAND_LINES,
-  FOLDED_DIFF_LINES,
   JOB_LOCAL_FIND_RESERVED_KEYS,
   MAX_SETTLED_LOCAL_SHELL_CARDS,
   MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS,
   MODAL_INSPECTION_ACTIONS,
   RENDERER_RECONCILE_ATTEMPTS,
-  RESULT_PREVIEW_LINES,
-  TERMINAL_RESULT_TOOLS,
   TODO_CLICK_COALESCE_MS,
   USER_MESSAGE_COMPACT_THRESHOLD_ROWS,
   USER_MESSAGE_HEAD_ROWS,
   USER_MESSAGE_TAIL_ROWS,
-  XML_ENVELOPE_RESULT_TOOLS,
   minMeaningfulTitleWidth,
   modelFromLabel,
-  preview,
-  subCallResultLines,
   todoCompactLimit,
-  workflowMemberMark,
-  workflowStatusPill,
 } from './tui/app/transcript-format.ts'
 import {
-  applyPatchLocationsCount,
   deepFreeze,
   pendingTailRowKey,
   pendingUserDisclosureKey,
@@ -563,13 +494,10 @@ import { InputHistoryController } from './tui/app/input-history-controller.ts'
 import {
   editorInputEventOf,
   leaderHint,
-  localShellHasHiddenBody,
-  localShellOutcomeSummary,
   overlayOptionsOf,
   releaseAbortBinding,
   rollbackBlockingPresentation,
   settle,
-  shellPrompt,
   terminalCommand,
 } from './tui/app/overlay-input-helpers.ts'
 import {
@@ -582,16 +510,11 @@ import {
   paintedSegmentsForSelection,
   projectFullSearchSourceSnippet,
   rowContainerPath,
-  searchPresentationSensitive,
   searchTargetRendersNoOccurrence,
-  semanticSnapshotOf,
   viewportAnchorIdentity,
 } from './tui/app/search-reveal-helpers.ts'
 import {
   actionCardRowActionAt,
-  addContiguousTextRows,
-  bakesFoldedWidth,
-  blockDisplayText,
   deliverableFieldRegionsOf,
   deliverableRowActionAt,
   fullscreenActionCardRowHits,
@@ -600,7 +523,6 @@ import {
   fullscreenTodoTop,
   isModalInspectionSafeHit,
   nearestRowContainer,
-  pureActionCardFenceMessage,
   resolveFullscreenTranscriptCell,
   resolvePaintedActionCardRowHit,
   resolvePaintedDeliverableRowHit,
@@ -1673,6 +1595,9 @@ export class TuiApp {
   private readonly workspaceLaunchers: WorkspaceLaunchers
   /** Image / SVG / Output viewer launches and the SVG viewer source fence. */
   private readonly mediaViewersHost: MediaViewersHost
+  /** Phase 2A: pure transcript message/tool-body renderers over the narrow
+   *  host seam declared below. */
+  private readonly transcriptMessageRenderer: TranscriptMessageRenderer
   /** M8: still-owned plugin overlay leases (closed by the final dispose —
    * plan §13.3: leases are generation-scoped). */
   private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle>()
@@ -3482,6 +3407,75 @@ export class TuiApp {
       requestRender: (force) => this.requestRender(force),
       taskStopKeyHint: () => this.keybindings.keyHint('tasks.stop'),
     })
+    // Phase 2A: compose the pure transcript renderers over a narrow host seam.
+    // The shared Maps remain owned by TuiApp until Phase 2B migrates them.
+    const transcriptRendererHost: TranscriptRendererHost = {
+      messageComponents: this.messageComponents,
+      visualFigureHandles: this.visualFigureHandles,
+      visualAssistantBodies: this.visualAssistantBodies,
+      subCallHitsByMessage: this.subCallHitsByMessage,
+      workflowHitsByMessage: this.workflowHitsByMessage,
+      searchSourceRegionsByMessage: this.searchSourceRegionsByMessage,
+      messageImageOccurrences: this.messageImageOccurrences,
+      visualEpoch: () => this.visualEpoch,
+      isVisualSelected: (message, ref) => this.isVisualSelected(message, ref),
+      clearVisualSelectionFor: (message) => {
+        if (this.visualSelection?.message === message) this.visualSelection = undefined
+      },
+      iconStyle: () => this.iconStyle,
+      imageTheme: () => this.imageTheme,
+      workspaceRoot: () => this.workspaceRoot,
+      displayWorkspaceRoot: () => this.displayWorkspaceRoot(),
+      isFullscreen: () => this.fullscreen !== undefined,
+      imageLoader: () => this.imageLoader,
+      svgRasterLoader: () => this.svgRasterLoader,
+      graphics: () => this.graphics,
+      imageProtocolPreference: () => this.imageProtocolPreference,
+      keybindings: () => this.keybindings,
+      present: () => this.present,
+      renderers: () => this.renderers,
+      themeRevision: () => this.themeController.currentThemeRevision(),
+      searchPresentationRevision: () => this.searchPresentationRevision,
+      subCallExpandedRevision: () => this.subCallExpandedRevision,
+      actionCardRevision: () => this.actionCardsHost.revision,
+      hasActionCardPort: () => this.actionCardsHost.hasActionCardPort,
+      timelineReceiptRevision: () => this.dockOverlays.timelineReceiptRevision,
+      workflowDisclosureRevision: () => this.workflowDisclosureRevision,
+      timelineReceiptDecimals: () => this.dockOverlays.timelineReceiptDecimals(),
+      transcriptRenderWidth: () => this.transcriptRenderWidth(),
+      userExpandBoundary: () => this.userExpandBoundary(),
+      messageRenderState: (message, boundary, userBoundary) => this.messageRenderState(message, boundary, userBoundary),
+      subCallExpanded: id => this.subCallExpanded.has(id),
+      forcesSubCallExpandedTemporarily: id => this.forcesSubCallExpandedTemporarily(id),
+      workflowRunOpen: message => this.workflowRunOpen(message),
+      workflowPhaseOpen: (runId, phaseKey, phase) => this.workflowPhaseOpen(runId, phaseKey, phase),
+      searchContextMember: message => this.searchContextMember(message),
+      actionCardTailProposal: message => this.actionCardsHost.actionCardTailProposal(message),
+      withActionCardTail: (body, message, width) => this.actionCardsHost.withActionCardTail(body, message, width),
+      deliveredFilesPointerOwned: () => this.deliveredFilesPointerOwned(),
+      deliveredFilesEntryAvailable: () => this.deliveredFilesEntryAvailable(),
+      contextSenderDisplayNameOf: message => this.contextSenderDisplayNameOf(message),
+      expandHint: hint => this.expandHint(hint),
+      localShellSubmissionOf: message => this.localShellSubmissionOf(message),
+      questionAnswerText: message => this.questionAnswerText(message),
+      userDisclosureAffordanceAvailable: () => this.userDisclosureAffordanceAvailable(),
+      messageFoldDisclosureAvailable: () => this.messageFoldDisclosureAvailable(),
+      userCompactMarker: (hiddenRows, availableWidth, hint) => this.userCompactMarker(hiddenRows, availableWidth, hint),
+      renderOwner: () => this,
+      capturedImageOccurrences: {
+        get: () => this.capturedImageOccurrences,
+        set: (value) => { this.capturedImageOccurrences = value },
+      },
+      recordImageOccurrence: (message, imageIndex, ref) => this.recordImageOccurrence(message, imageIndex, ref),
+      imageThumbnail: (ref, message, imageIndex, collapsedRef) => this.imageThumbnail(ref, message, imageIndex, collapsedRef),
+      occurrenceCollapsedRef: (message, imageIndex) => this.occurrenceCollapsedRef(message, imageIndex),
+      settleThumbnailRender: () => this.settleThumbnailRender(),
+      copyVisualPayload: handle => this.copyVisualPayload(handle),
+      openSvgViewer: handle => this.openSvgViewer(handle),
+      onRendererError: record => { this.rendererError?.(record) },
+      onRendererRecovered: record => { this.rendererRecovered?.(record) },
+    }
+    this.transcriptMessageRenderer = new TranscriptMessageRenderer(transcriptRendererHost)
     this.editorSeat = new EditorSeatMount()
     this.editorSeat.replace(this.editor)
     // If a plugin editor already won the registry (registration before
@@ -19132,709 +19126,19 @@ export class TuiApp {
     return { expanded, fullReveal, expandHint, deliverableSurface, actionCardSurface }
   }
 
+  /** Thin delegate to the migrated message renderer (Phase 2A). */
   private componentForMessage(
     message: TranscriptMessage,
     boundary: number,
-    width = this.transcriptRenderWidth(),
-    userBoundary = this.userExpandBoundary(),
+    width?: number,
+    userBoundary?: number,
   ): Component {
-    // Focus-expanded turns reveal their process TIMELINE (plan §15.1 +
-    // the secondary-disclosure supplement): in FULLSCREEN the foldable
-    // process cards default COMPACT inside an open Thought and only the
-    // per-card override full-reveals them; in REGULAR any expanded root
-    // full-reveals (no mouse, no dead compact cards). Collapsed Focus
-    // turns never reach this method: their process rows are absent from
-    // the projection.
-    const state = this.messageRenderState(message, boundary, userBoundary)
-
-    // M7 (plan §12.1): the cache identity embeds the RENDERER id + the
-    // registry revision — a renderer registering/unloading rebuilds the
-    // affected components (an HMR must never hit an old component).
-    const entry = this.messageComponents.get(message)
-    if (entry === undefined) {
-      const built = this.buildMessage(message, boundary, userBoundary, state, width)
-      this.captureComponentState(built, message)
-      this.messageComponents.set(message, built)
-      return built.component
-    }
-    // Staleness: fold boundary, theme revision, expansion, the full-reveal
-    // flag, the click-hint owner, the WIDTH a width-BAKING build truncated
-    // its folds at (a resize re-bakes ONLY those entries at the new
-    // content width — render-time width-aware builds and plugin views
-    // stay cached, so a resize never re-runs a plugin renderer for
-    // unchanged content), the RENDERER identity (registry revision
-    // changed → the winner may differ), or the message's own content. The
-    // registry revision comparison is the CHEAP gate (plan §23): renderer
-    // functions run only inside buildMessage, never for unchanged content.
-    const rendererRevisionChanged = this.renderers !== undefined && entry.rendererRevision !== this.renderers.revisionOf()
-    const hasActionCardTailNow = message.kind === 'assistant' && this.actionCardsHost.actionCardTailProposal(message) !== undefined
-    // The Host long-user fold state (the user boundary, expansion, full-reveal
-    // and hint) is read ONLY by the HOST user bubble, and a user message never
-    // reads the PROCESS boundary at all (`effectiveMessageExpanded`'s user
-    // branch uses its own boundary). A plugin-owned kind:'user' presentation
-    // consumes none of it — its snapshot has no expanded field and the Host
-    // draws no marker. Leaving those Host-only inputs in the identity re-ran
-    // extension user renderers on every process/user boundary shift or surface
-    // swap. The renderer-registry revision still handles Host↔plugin ownership
-    // changes.
-    const userCandidate = isUserMessageDisclosureCandidate(message)
-    const pluginOwnsUser = userCandidate && entry.rendererId !== undefined
-    const foldStateChanged = pluginOwnsUser
-      ? false
-      : userCandidate
-        ? entry.userBoundary !== userBoundary
-          || entry.expanded !== state.expanded
-          || entry.fullReveal !== state.fullReveal
-          || entry.expandHint !== state.expandHint
-        : entry.boundary !== boundary
-          || entry.expanded !== state.expanded
-          || entry.fullReveal !== state.fullReveal
-          || entry.expandHint !== state.expandHint
-    const cacheIdentityChanged = foldStateChanged
-      || entry.deliverableSurface !== state.deliverableSurface
-      || (entry.actionCardSurface ?? '') !== state.actionCardSurface
-      || (entry.actionCardRevision !== undefined && entry.actionCardRevision !== this.actionCardsHost.revision
-        && (entry.actionCardTail === true || hasActionCardTailNow))
-      || (entry.builtWidth !== undefined && entry.builtWidth !== width)
-      || entry.themeRev !== this.themeController.currentThemeRevision()
-      || entry.iconStyle !== this.iconStyle
-      || entry.keymapRev !== this.keybindings.revision()
-      // Only cards whose RENDERED ROWS depend on the search target (a Workflow
-      // search-only context row, a PTC search-forced sub-call body) need the
-      // search revision in their cache identity — a global key would re-run
-      // every plugin renderer on each search jump. Every other card's search
-      // reveal is already covered by `foldStateChanged` (the effective
-      // expansion/full-reveal), and the highlight lives in the mount wrapper.
-      || (entry.searchPresentationRev !== this.searchPresentationRevision && searchPresentationSensitive(message))
-      || rendererRevisionChanged
-    if (cacheIdentityChanged || this.componentStale(entry, message)) {
-      // Streaming reuse: a pure single-text Host Assistant card keeps its
-      // Markdown instance (and pi-tui's lexed-block, rendered-block and
-      // highlighted-code caches) while every cache identity other than the
-      // message text is unchanged. Any shape, wrapper, theme, fold or content
-      // transition falls through to the full dispose + rebuild below.
-      const currentComponent = entry.component
-      const canReuseAssistantMarkdown = !cacheIdentityChanged
-        && message.kind === 'assistant'
-        && currentComponent instanceof AssistantMarkdownComponent
-        && entry.rendererId === undefined
-        && entry.text !== message.text
-        && entry.content === message.content
-        && entry.displayBlocks === message.displayBlocks
-        && entry.visualPresentationRevision === assistantVisualPresentationRevision(message)
-        && entry.interrupted === (message.interrupted === true)
-        && (assistantVisualPresentation(message)?.publications?.length ?? 0) === 0
-        && !pureActionCardFenceMessage(message)
-        && message.displayBlocks === undefined
-        && !(message.content !== undefined && message.content.some(block => block.type !== 'text'))
-        && message.interrupted !== true
-        && (message.deliverables?.length ?? 0) === 0
-        && !hasActionCardTailNow
-        && entry.actionCardTail !== true
-      if (canReuseAssistantMarkdown && currentComponent instanceof AssistantMarkdownComponent) {
-        const nextText = sanitizeDisplayText(stripActionCardFences(message.text))
-        if (currentComponent.setText(nextText)) {
-          entry.contentVersion = (entry.contentVersion ?? 0) + 1
-        }
-        this.captureComponentState(entry, message)
-        return currentComponent
-      }
-      // Dispose the OLD component (a thumbnail's loader subscription) so a
-      // rebuild never leaks listeners (round-1 finding 7).
-      const previous = entry.component as { dispose?: () => void } | undefined
-      if (previous?.dispose !== undefined) {
-        try {
-          previous.dispose()
-        } catch {
-          // Best effort: a cached component's dispose must not break a paint.
-        }
-      }
-      const rebuilt = this.buildMessage(message, boundary, userBoundary, state, width)
-      entry.component = rebuilt.component
-      entry.boundary = rebuilt.boundary
-      entry.userBoundary = rebuilt.userBoundary
-      entry.builtWidth = rebuilt.builtWidth
-      entry.themeRev = rebuilt.themeRev
-      entry.iconStyle = rebuilt.iconStyle
-      entry.expanded = rebuilt.expanded
-      entry.fullReveal = rebuilt.fullReveal
-      entry.expandHint = rebuilt.expandHint
-      entry.deliverableSurface = rebuilt.deliverableSurface
-      entry.actionCardSurface = rebuilt.actionCardSurface
-      entry.actionCardRevision = rebuilt.actionCardRevision
-      entry.actionCardTail = rebuilt.actionCardTail
-      entry.keymapRev = rebuilt.keymapRev
-      entry.searchPresentationRev = rebuilt.searchPresentationRev
-      entry.rendererId = rebuilt.rendererId
-      entry.rendererRevision = rebuilt.rendererRevision
-      entry.contentVersion = (entry.contentVersion ?? 0) + 1
-      this.captureComponentState(entry, message)
-    }
-    return entry.component
+    return this.transcriptMessageRenderer.componentForMessage(message, boundary, width, userBoundary)
   }
 
-  /**
-   * Build one message's component + renderer identity in a SINGLE pass
-   * (round-1 finding 1: the recorded identity always matches the view
-   * actually built). When the renderer registry is present, the plugin
-   * chain runs ONCE here and its result — view + rendererId + the
-   * registry revision (even for a HOST-fallback entry — round-1 finding
-   * 2) — is what the cache stores. Renderers never run in the frame loop
-   * for unchanged content (plan §23).
-   */
-  private buildMessage(
-    message: TranscriptMessage,
-    boundary: number,
-    userBoundary: number,
-    state: { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint; deliverableSurface: string; actionCardSurface: string },
-    width: number,
-  ): MessageComponentEntry {
-    const registry = this.renderers
-    // Capture the revision that produced this renderer SELECTION before the
-    // callback runs: a plugin render() may synchronously dispose/register
-    // renderers (re-entrant mutation), and stamping a revision read AFTER the
-    // callback would claim a freshness the component does not have — the next
-    // gate would then skip the reconcile and keep a disposed renderer's view.
-    const rendererRevision = registry?.revisionOf()
-    // An open opaque Assistant item is a transient display contract, not part
-    // of the semantic renderer snapshot. Host rendering must own this frame so
-    // an extension renderer cannot hide the immediate pending row; once the
-    // block closes, the normal extension path resumes.
-    const hasOpenOpaque = message.kind === 'assistant'
-      && message.displayBlocks?.some(block => block.kind === 'open-opaque') === true
-    const rendered = registry === undefined || hasOpenOpaque
-      ? undefined
-      : this.renderThroughExtensions(message, state.expanded)
-    // The width-baking flag is a HOST-build property: plugin components
-    // never bake width (compiled views wrap at render time), so a resize
-    // must not invalidate them — the renderer-cache contract (renderers
-    // never run for unchanged content) survives resizes.
-    const hostBuilt = rendered === undefined
-    if (!hostBuilt) {
-      // An extension renderer owns the whole card: the host sub-call tree
-      // is not rendered, so its render-time hit map must not survive (a
-      // ghost click target could toggle an invisible child). The Workflow
-      // hit map is cleared with it — a plugin-rendered workflow card must
-      // never dispatch host workflow actions against stale geometry
-      // (review finding).
-      this.subCallHitsByMessage.delete(message)
-      this.workflowHitsByMessage.delete(message)
-      this.searchSourceRegionsByMessage.delete(message)
-      // A plugin-owned component renders no Host image occurrences, so a
-      // stale candidate list from a previous Host build must not survive.
-      this.messageImageOccurrences.delete(message)
-    }
-    return {
-      // The EFFECTIVE expansion (the surface-adaptive rule) drives the
-      // renderer: fullscreen secondaries default compact (per-card
-      // override full-reveals), regular expanded roots full-reveal.
-      component: hostBuilt
-        ? this.renderHostMessage(message, state, width)
-        : this.actionCardsHost.withActionCardTail(
-            this.withDeliveredFiles(rendered.component, message, state.expanded),
-            message,
-            width,
-          ),
-      boundary,
-      userBoundary,
-      builtWidth: hostBuilt && bakesFoldedWidth(message, state.expanded) ? width : undefined,
-      themeRev: this.themeController.currentThemeRevision(),
-      iconStyle: this.iconStyle,
-      expanded: state.expanded,
-      fullReveal: state.fullReveal,
-      expandHint: state.expandHint,
-      deliverableSurface: state.deliverableSurface,
-      actionCardSurface: state.actionCardSurface,
-      actionCardRevision: this.actionCardsHost.revision,
-      actionCardTail: message.kind === 'assistant' && this.actionCardsHost.actionCardTailProposal(message) !== undefined,
-      // The RENDERED fold hints bake the EFFECTIVE key: the keymap
-      // revision joins the cache identity so a remap/safe-mode/plugin
-      // rebuild refreshes every hint-bearing card (review finding).
-      keymapRev: this.keybindings.revision(),
-      rendererId: rendered?.rendererId,
-      rendererRevision,
-      subCallExpandedRev: this.subCallExpandedRevision,
-      searchPresentationRev: this.searchPresentationRevision,
-    }
-  }
-
-  /** Build one HOST message component while collecting its rendered image
-   * occurrences in render order (Image UX PR2). Called once per host build
-   * from `buildMessage`; the collector is consumed in `finally` so a throwing
-   * renderer never leaks a half-built candidate list into the picker. */
-  private renderHostMessage(
-    message: TranscriptMessage,
-    state: { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint },
-    width: number,
-  ): Component {
-    const occurrences: TranscriptImageOccurrence[] = []
-    this.capturedImageOccurrences = occurrences
-    try {
-      return this.renderMessage(message, state.expanded, state.expandHint, state.fullReveal, width)
-    } finally {
-      this.capturedImageOccurrences = undefined
-      this.messageImageOccurrences.set(message, occurrences)
-    }
-  }
-
-  /** Record the message values a component was built from. */
-  private captureComponentState(entry: MessageComponentEntry, message: TranscriptMessage): void {
-    switch (message.kind) {
-      case 'user':
-      case 'assistant':
-      case 'thinking':
-      case 'system':
-        entry.text = message.text
-        entry.content = message.kind === 'user' || message.kind === 'assistant' || message.kind === 'system'
-          ? message.content
-          : undefined
-        entry.displayBlocks = message.kind === 'assistant' ? message.displayBlocks : undefined
-        entry.presentationRevision = message.kind === 'assistant' ? assistantPresentationRevision(message) : undefined
-        entry.visualPresentationRevision = message.kind === 'assistant' ? assistantVisualPresentationRevision(message) : undefined
-        entry.interrupted = message.kind === 'assistant' ? message.interrupted === true : undefined
-        entry.running = message.kind === 'thinking' ? message.running : undefined
-        entry.label = message.kind === 'system' ? message.label : undefined
-        entry.summary = message.kind === 'system' ? message.summary : undefined
-        entry.senderDisplayName = message.kind === 'system' ? this.contextSenderDisplayNameOf(message) : undefined
-        break
-      case 'tool':
-        entry.status = message.status
-        entry.args = message.args
-        entry.result = message.result
-        entry.meta = message.meta
-        entry.subCalls = message.subCalls
-        entry.subtreeRevision = message.subtreeRevision
-        entry.error = message.error
-        entry.resultBlocks = message.resultBlocks
-        entry.timelineReceiptRevision = this.dockOverlays.timelineReceiptRevision
-        break
-      case 'workflow':
-        // The run status and the members array reference (replaced on every
-        // visible member/status change — plan §6.2) drive the staleness
-        // check; the run name is durable and never changes. The disclosure
-        // revision covers Run/Phase toggles and one-shot transitions (PR2
-        // plan §16.8 — the rendered rows depend on the disclosure state).
-        entry.status = message.status
-        entry.members = message.members
-        entry.workflowDisclosureRev = this.workflowDisclosureRevision
-        break
-      case 'summary':
-        break
-      case 'command':
-        entry.commandOutcome = message.outcome
-        break
-      case 'compaction':
-        entry.text = message.text
-        entry.items = message.items
-        entry.tokens = message.tokens
-        entry.running = message.running
-        entry.errorText = message.error
-        // The combined manual-compaction owner: the fused command (and its
-        // outcome reference) is part of the card's rendered facts, so a fuse
-        // or settlement must rebuild it.
-        entry.compactionSourceCommand = message.sourceCommand
-        entry.commandOutcome = message.sourceCommand?.outcome
-        break
-    }
-  }
-
-  /** Whether the message content changed since the component was built. */
-  private componentStale(entry: MessageComponentEntry, message: TranscriptMessage): boolean {
-    switch (message.kind) {
-      case 'user':
-        return entry.text !== message.text || entry.content !== message.content
-      case 'assistant':
-        return entry.text !== message.text || entry.content !== message.content
-          || entry.displayBlocks !== message.displayBlocks
-          || entry.presentationRevision !== assistantPresentationRevision(message)
-          || entry.visualPresentationRevision !== assistantVisualPresentationRevision(message)
-          || entry.interrupted !== (message.interrupted === true)
-      case 'thinking':
-        return entry.text !== message.text || entry.running !== message.running
-      case 'system':
-        // `content` is the image-bearing PTC Context's structured display
-        // projection: a new row (or a replaced content array) must rebuild it
-        // so stale thumbnails/occurrences never survive a source change.
-        return entry.text !== message.text || entry.label !== message.label || entry.summary !== message.summary
-          || entry.content !== message.content
-          || entry.senderDisplayName !== this.contextSenderDisplayNameOf(message)
-      case 'tool':
-        return entry.status !== message.status || entry.args !== message.args
-          || entry.result !== message.result || entry.meta !== message.meta
-          || entry.subCalls !== message.subCalls
-          || entry.subtreeRevision !== message.subtreeRevision
-          || entry.timelineReceiptRevision !== this.dockOverlays.timelineReceiptRevision
-          || ((message.subCalls?.length ?? 0) > 0 && entry.subCallExpandedRev !== this.subCallExpandedRevision)
-          || entry.error !== message.error || entry.resultBlocks !== message.resultBlocks
-      case 'workflow':
-        // The members array reference is replaced on every visible change
-        // (plan §6.2), so reference comparison is the reliable invalidation
-        // evidence — never an in-place-mutation coincidence. The disclosure
-        // revision invalidates on Run/Phase toggles and one-shot
-        // transitions (PR2 plan §16.8).
-        return entry.status !== message.status || entry.members !== message.members
-          || entry.workflowDisclosureRev !== this.workflowDisclosureRevision
-      case 'summary':
-        return false
-      case 'command':
-        // The outcome object reference is replaced on settlement, so
-        // reference comparison is the reliable invalidation evidence.
-        return entry.commandOutcome !== message.outcome
-      case 'compaction':
-        return entry.text !== message.text || entry.items !== message.items
-          || entry.tokens !== message.tokens || entry.running !== message.running
-          || entry.errorText !== message.error
-          || entry.compactionSourceCommand !== message.sourceCommand
-          || entry.commandOutcome !== message.sourceCommand?.outcome
-    }
-  }
-
-  /** Render an ordered Assistant display projection. Open opaque items are
-   * independent dim rows; content items reuse the finalized block renderer. */
-  private renderAssistantDisplaySequence(
-    displayBlocks: readonly AssistantDisplayBlock[],
-    makeText: (text: string) => Component,
-    message: TranscriptMessage,
-  ): Component {
-    const container = new Container()
-    const canRenderImages = this.imageLoader !== undefined && this.imageTheme !== undefined
-    let textBlocks: import('@deepseek-ai/dsh-llm').ContentBlock[] = []
-    const flushText = (): void => {
-      if (textBlocks.length > 0) {
-        container.addChild(makeText(textWithAttachmentMarkers(textBlocks)))
-        textBlocks = []
-      }
-    }
-    let imageIndex = 0
-    for (const displayBlock of displayBlocks) {
-      if (displayBlock.kind === 'open-opaque') {
-        flushText()
-        container.addChild(new Text(color.textDim(sanitizeDisplayText(openOpaqueBlockFallbackText(displayBlock.blockType))), 0, 0))
-        // An open image block RESERVES its occurrence rank: the ordinal is
-        // the block's position among ALL image blocks of the message, so a
-        // later block closing first (out-of-order block-end is legal in the
-        // DSH stream invariant) never renumbers an earlier occurrence.
-        if (displayBlock.blockType === 'image') imageIndex += 1
-        continue
-      }
-      const block = displayBlock.block
-      if (block.type === 'text') {
-        textBlocks.push(block)
-      } else if (block.type === 'image') {
-        if (!canRenderImages) {
-          // Loader-less hosts keep the image position as an inline marker —
-          // and still register the source occurrence as a viewer candidate
-          // (the Viewer will show `Preview unavailable`; no read is fired).
-          textBlocks.push(block)
-          this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-        } else {
-          flushText()
-          container.addChild(this.imageThumbnail(
-            block.attachment as ImageAttachmentRefLike,
-            message,
-            imageIndex,
-            this.occurrenceCollapsedRef(message, imageIndex),
-          ))
-        }
-        imageIndex += 1
-      } else if (block.type === 'file') {
-        flushText()
-        container.addChild(new FileAttachmentComponent(block.attachment, { fallbackColor: color.textDim }))
-      } else if (block.type === 'reasoning' || block.type === 'tool-call') {
-        // These blocks belong to the existing thinking/tool surfaces, not the
-        // assistant's ordinary markdown body. Every other finalized block
-        // falls through to the explicit bounded fallback below.
-        continue
-      } else {
-        flushText()
-        container.addChild(new Text(color.textDim(sanitizeDisplayText(finalizedBlockFallbackText(block))), 0, 0))
-      }
-    }
-    flushText()
-    return container
-  }
-
-  /**
-   * Render finalized message blocks IN ORDER (plan §15.2): text blocks fold
-   * into one text component per run, images use the existing thumbnail path
-   * when available (or their flat marker without a loader), files use their
-   * metadata-only row, and unknown blocks use the bounded explicit fallback.
-   * Reasoning and tool-call blocks retain their existing process ownership.
-   */
-  private renderBlockSequence(
-    content: readonly import('@deepseek-ai/dsh-llm').ContentBlock[],
-    makeText: (text: string) => Component,
-    message: TranscriptMessage,
-  ): Component {
-    return this.renderAssistantDisplaySequence(
-      content.map(block => ({ kind: 'content' as const, block })),
-      makeText,
-      message,
-    )
-  }
-
-  /**
-   * Render a user message with its flat marker plus rich attachment rows.
-   * Existing image-only/mixed-image UX keeps one submitted bubble followed by
-   * thumbnail rows. When a file or generic block is present, segments become
-   * ordered bubble/row children so `[text, file, text, unknown, image]` keeps
-   * its finalized block order without resolving bytes or paths.
-   */
-  private renderUserBlocks(
-    content: readonly import('@deepseek-ai/dsh-llm').ContentBlock[],
-    message: TranscriptMessage,
-  ): Component {
-    const container = new Container()
-    const marker = `${color.roleUser('❯')} `
-    const bubble = (child: Component): void => {
-      container.addChild(new UserBubbleComponent(child, marker, color.roleUserBg))
-    }
-    const hasOrderedRows = content.some(block => block.type === 'file' || (block.type !== 'text' && block.type !== 'image'))
-    if (!hasOrderedRows) {
-      bubble(new Text(sanitizeDisplayText(textWithAttachmentMarkers(content)), 0, 0))
-      let imageIndex = 0
-      for (const block of content) {
-        if (block.type === 'image') {
-          if (this.imageLoader !== undefined && this.imageTheme !== undefined) {
-            container.addChild(this.imageThumbnail(
-              block.attachment as ImageAttachmentRefLike,
-              message,
-              imageIndex,
-              this.occurrenceCollapsedRef(message, imageIndex),
-            ))
-          } else {
-            this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-          }
-          imageIndex += 1
-        }
-      }
-      return container
-    }
-
-    let textBlocks: import('@deepseek-ai/dsh-llm').ContentBlock[] = []
-    const flushText = (): void => {
-      if (textBlocks.length > 0) {
-        bubble(new Text(sanitizeDisplayText(textWithAttachmentMarkers(textBlocks)), 0, 0))
-        textBlocks = []
-      }
-    }
-    let imageIndex = 0
-    for (const block of content) {
-      if (block.type === 'text') {
-        textBlocks.push(block)
-      } else if (block.type === 'image') {
-        textBlocks.push(block)
-        flushText()
-        if (this.imageLoader !== undefined && this.imageTheme !== undefined) {
-          container.addChild(this.imageThumbnail(
-            block.attachment as ImageAttachmentRefLike,
-            message,
-            imageIndex,
-            this.occurrenceCollapsedRef(message, imageIndex),
-          ))
-        } else {
-          this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-        }
-        imageIndex += 1
-      } else if (block.type === 'file') {
-        flushText()
-        bubble(new FileAttachmentComponent(block.attachment, { fallbackColor: color.textDim }))
-      } else {
-        flushText()
-        bubble(new Text(color.textDim(sanitizeDisplayText(finalizedBlockFallbackText(block))), 0, 0))
-      }
-    }
-    flushText()
-    return container
-  }
-
-  /**
-   * Render the ONE ordered Assistant body for qualified published visuals.
-   * The bullet wrapper stays the SAME single `BulletedComponent` owner as the
-   * no-visual path; the ordered body only replaces the inner markdown/block
-   * sequence, never the transcript row or its disclosure identity.
-   */
-  private renderVisualAssistantBody(
-    message: Extract<TranscriptMessage, { kind: 'assistant' }>,
-    publications: readonly PublishedVisual[],
-    bullet: string,
-  ): Component {
-    const strippedText = stripActionCardFences(message.text)
-    const displayContent = message.content?.map(block =>
-      block.type === 'text' ? { ...block, text: stripActionCardFences(block.text) } : block)
-    const blocks = displayContent !== undefined && displayContent.length > 0
-      ? displayContent
-      : [{ type: 'text' as const, text: strippedText }]
-    const plan = planVisualPlacement({
-      text: strippedText,
-      ...(displayContent === undefined ? {} : { content: displayContent }),
-      publications,
-    })
-    // A rebuild replaces the exact occurrence set this row commits: the old
-    // handles must never satisfy a press, a selection or a copy receipt.
-    this.visualFigureHandles.delete(message)
-    const body = new VisualAssistantBody({
-      pieces: plan.pieces,
-      definitions: plan.definitions,
-      blocks,
-      theme: markdownTheme,
-      markdownOptions: HOST_MARKDOWN_OPTIONS,
-      paint: text => color.textDim(text),
-      requestRender: () => this.settleThumbnailRender(),
-      figure: piece => this.visualFigureOptions(message, piece),
-      nonText: (block, blockIndex) => this.renderVisualAssistantNonText(block, blockIndex, message),
-    })
-    this.visualAssistantBodies.set(message, { body, indent: visibleWidth(bullet) })
-    return new BulletedComponent(body, bullet)
-  }
-
-  /**
-   * Build the per-figure inputs for one published occurrence: the exact
-   * authorized publication, the live selection predicate and the Copy/View
-   * intents. The figure owns no Session and no keymap; every business effect
-   * resolves the CURRENT handle here at execution time.
-   */
-  private visualFigureOptions(
-    message: Extract<TranscriptMessage, { kind: 'assistant' }>,
-    piece: VisualPiece,
-  ): VisualFigureOptions {
-    const handle: TranscriptVisualHandle = {
-      message,
-      ref: piece.ref,
-      publication: piece.publication,
-      generation: this.visualEpoch,
-    }
-    let byRef = this.visualFigureHandles.get(message)
-    if (byRef === undefined) {
-      byRef = new Map()
-      this.visualFigureHandles.set(message, byRef)
-    }
-    byRef.set(piece.ref, handle)
-    const source = piece.publication.source
-    const isSvg = source.svg !== undefined && source.svgSource !== undefined
-    return {
-      publication: piece.publication,
-      selected: () => this.isVisualSelected(message, piece.ref),
-      paint: text => color.textDim(text),
-      requestRender: () => this.settleThumbnailRender(),
-      imageProtocolPreference: this.imageProtocolPreference,
-      onCopy: () => this.copyVisualPayload(handle),
-      ...(isSvg ? { onView: () => this.openSvgViewer(handle) } : {}),
-      ...(isSvg && this.svgRasterLoader !== undefined && this.imageTheme !== undefined
-        ? {
-            svgLoader: this.svgRasterLoader,
-            svgTheme: this.imageTheme,
-            svgAdmissionWidth: source.svgAdmissionWidth,
-            ...(this.graphics === undefined ? {} : { graphics: this.graphics }),
-          }
-        : {}),
-    }
-  }
-
-  /**
-   * Materialize one non-text Assistant ContentBlock through the EXISTING host
-   * renderer (image occurrence + viewer ownership, file row, bounded fallback).
-   * This is the same behavior `renderBlockSequence` uses at that position.
-   */
-  private renderVisualAssistantNonText(
-    block: import('@deepseek-ai/dsh-llm').ContentBlock,
-    blockIndex: number,
-    message: Extract<TranscriptMessage, { kind: 'assistant' }>,
-  ): Component | undefined {
-    if (block.type === 'reasoning' || block.type === 'tool-call') return undefined
-    if (block.type === 'image') {
-      let imageIndex = 0
-      for (const [index, candidate] of (message.content ?? []).entries()) {
-        if (index >= blockIndex) break
-        if (candidate.type === 'image') imageIndex += 1
-      }
-      if (this.imageLoader !== undefined && this.imageTheme !== undefined) {
-        return this.imageThumbnail(
-          block.attachment as ImageAttachmentRefLike,
-          message,
-          imageIndex,
-          this.occurrenceCollapsedRef(message, imageIndex),
-        )
-      }
-      this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-      return new Text(sanitizeDisplayText(textWithAttachmentMarkers([block])), 0, 0)
-    }
-    if (block.type === 'file') {
-      return new FileAttachmentComponent(block.attachment, { fallbackColor: color.textDim })
-    }
-    return new Text(color.textDim(sanitizeDisplayText(finalizedBlockFallbackText(block))), 0, 0)
-  }
-
-  /**
-   * The painted published-visual geometry of one message entry, in ENTRY
-   * coordinates. The Assistant body renders at the bullet's inner width, so
-   * the figure's columns shift by the bullet prefix; rows are unchanged (the
-   * visual body is the first painted child of every Assistant wrapper).
-   */
+  /** Thin delegate to the migrated message renderer (Phase 2A). */
   private visualHitsOf(message: TranscriptMessage, width: number): ReadonlyArray<TranscriptVisualHit> {
-    const record = this.visualAssistantBodies.get(message)
-    const byRef = this.visualFigureHandles.get(message)
-    if (record === undefined || byRef === undefined) return []
-    const inner = Math.max(1, width - record.indent)
-    const hits: TranscriptVisualHit[] = []
-    for (const painted of record.body.paintedVisualHits(inner)) {
-      const handle = byRef.get(painted.ref)
-      if (handle === undefined) continue
-      hits.push({
-        handle,
-        top: painted.top,
-        height: painted.height,
-        actions: painted.actions.map(action => ({
-          action: action.action,
-          row: action.row,
-          startCol: action.startCol + record.indent,
-          endCol: action.endCol + record.indent,
-        })),
-        ...(painted.thumbnailBody === undefined
-          ? {}
-          : {
-              thumbnailBody: {
-                startRow: painted.thumbnailBody.startRow,
-                endRow: painted.thumbnailBody.endRow,
-                // Kitty paints under the bullet indent; Direct SIXEL states its
-                // own figure-relative left edge because the Screen owns the DCS
-                // position (column 1).
-                startCol: painted.thumbnailBody.startCol ?? record.indent,
-                endCol: painted.thumbnailBody.endCol + (painted.thumbnailBody.startCol ?? record.indent),
-              },
-            }),
-      })
-    }
-    return hits
-  }
-
-  /**
-   * Render one transcript message as a pi-tui component — the HOST
-   * renderer (M7: extensions are consulted by buildMessage, which owns
-   * the plugin chain + identity; renderMessage itself never re-runs a
-   * renderer, so a throwing renderer is invoked exactly once per build
-   * and the host fallback is single-path).
-   */
-  private withDeliveredFiles(
-    body: Component,
-    message: TranscriptMessage,
-    expanded: boolean,
-  ): Component {
-    if (message.kind !== 'assistant' || message.deliverables === undefined || message.deliverables.length === 0) return body
-    const result = new Container()
-    result.addChild(body)
-    result.addChild(new Text('', 0, 0))
-    result.addChild(new DeliveredFilesComponent(message.deliverables, expanded, {
-      pointerActions: this.deliveredFilesPointerOwned(),
-      // A surface without the injected browser capability has no executable
-      // `/deliverables` entry, so the tail must not advertise one.
-      commandEntry: this.deliveredFilesEntryAvailable(),
-      // The CURRENT display subject's root: a viewer's files must never be
-      // shortened against the main Session's cwd (and a missing root keeps the
-      // declared path unchanged instead of guessing one).
-      workspaceRoot: this.displayWorkspaceRoot(),
-    }))
-    return result
+    return this.transcriptMessageRenderer.visualHitsOf(message, width)
   }
 
   // ── Action Cards (official Session projection + local presentation) ──────
@@ -19889,957 +19193,6 @@ export class TuiApp {
     return agentContextSenderName(message, this.contextSenderLabels)
   }
 
-  private renderMessage(message: TranscriptMessage, expanded: boolean, expandHint: ExpandHint, fullReveal: boolean, width: number): Component {
-    if (message.kind === 'user') {
-      // dsh-web parity: the user's own input is a floating BUBBLE (its
-      // `--dsw-specific-bubble` background block) with a brand-blue ❯ —
-      // never kimi's amber text colour, and never the assistant's whale
-      // blue. The ❯ leads the FIRST line; wrapped continuation lines keep
-      // the background and indent under the marker, so multi-line input
-      // stays aligned inside one block.
-      if (message.content !== undefined && message.content.some(block => block.type !== 'text')) {
-        return this.renderUserBlocks(message.content, message)
-      }
-      // Long text-only prompts compact at the VISUAL-ROW level: the bubble
-      // renders head + marker + tail while collapsed. `expanded` (the
-      // surface-adaptive disclosure rule) comes from the render-cache
-      // identity, so Ctrl+O / a fullscreen marker click rebuilds this
-      // component from the canonical full text — the text is never mutated.
-      // An EXPANDED long prompt keeps the same compact-capable bubble: the
-      // bubble only reports that it is collapse-eligible, and its whole BODY
-      // is the local collapse surface. A regular surface with NO effective
-      // expand key has no affordance at all (fullscreen keeps the marker
-      // click), so it must render the full prompt rather than strand it.
-      if (this.userDisclosureAffordanceAvailable() && this.messageFoldDisclosureAvailable()) {
-        const hint = expandHint
-        return new UserBubbleComponent(
-          new Text(sanitizeDisplayText(message.text), 0, 0),
-          `${color.roleUser('❯')} `,
-          color.roleUserBg,
-          {
-            thresholdRows: USER_MESSAGE_COMPACT_THRESHOLD_ROWS,
-            headRows: USER_MESSAGE_HEAD_ROWS,
-            tailRows: USER_MESSAGE_TAIL_ROWS,
-            expanded,
-            compactMarker: (hiddenRows, available) => this.userCompactMarker(hiddenRows, available, hint),
-          },
-        )
-      }
-      return new UserBubbleComponent(
-        new Text(sanitizeDisplayText(message.text), 0, 0),
-        `${color.roleUser('❯')} `,
-        color.roleUserBg,
-      )
-    }
-    if (message.kind === 'assistant') {
-      // The leading bullet marks the FIRST markdown line; wrapped
-      // continuation lines indent under it (kimi prefix+indent parity), so
-      // the bullet never floats alone on its own row. The bullet follows
-      // the icon style (the whale under emoji, the list bullet under
-      // symbols/minimal — the continuation indent depends on it, so it is
-      // never hidden). The markdown stays a LIVE child: a terminal resize
-      // re-renders it at the new width, so tables reflow instead of
-      // re-wrapping a frozen render (the 5a76526 regression).
-      const bullet = color.primary(iconPrefix('assistant-bullet', this.iconStyle))
-      // The card is the SAME bulleted live Markdown; the subclass only makes
-      // that Markdown's own source-cell proof reachable for the search
-      // presentation (F2). Every other build (plugin, composite, visual,
-      // delivered/interrupted wrapper) is unchanged.
-      const makeAssistantText = (text: string): Component => {
-        const displayText = sanitizeDisplayText(stripActionCardFences(text))
-        return new AssistantMarkdownComponent(
-          new Markdown(displayText, 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS),
-          bullet,
-          displayText,
-        )
-      }
-      // ONLY the exact final Assistant row carries a sidecar (the runtime
-      // derives it from the complete Direct Session log). Every other answer
-      // keeps the original path byte for byte.
-      const publications = assistantVisualPresentation(message)?.publications
-      const visualBody = publications === undefined || publications.length === 0
-        ? undefined
-        : this.renderVisualAssistantBody(message, publications, bullet)
-      if (visualBody === undefined) {
-        // The row no longer carries a qualified visual: no figure geometry may
-        // survive as a click/selection/copy target.
-        this.visualAssistantBodies.delete(message)
-        this.visualFigureHandles.delete(message)
-        if (this.visualSelection?.message === message) this.visualSelection = undefined
-      }
-      const body = visualBody ?? (pureActionCardFenceMessage(message)
-        ? new Container()
-        : message.displayBlocks !== undefined
-          ? this.renderAssistantDisplaySequence(message.displayBlocks, makeAssistantText, message)
-          : message.content !== undefined && message.content.some(block => block.type !== 'text')
-            ? this.renderBlockSequence(message.content, makeAssistantText, message)
-            : makeAssistantText(message.text))
-      let bodyWithStatus = body
-      if (message.interrupted) {
-        const interrupted = new Container()
-        interrupted.addChild(body)
-        const interruptedRow = color.textDimItalic('  (interrupted)')
-        interrupted.addChild(new Text(interruptedRow, 0, 0, undefined, layoutSelectionRowsForText(interruptedRow)))
-        bodyWithStatus = interrupted
-      }
-      const withFiles = this.withDeliveredFiles(bodyWithStatus, message, expanded)
-      const withCard = this.actionCardsHost.withActionCardTail(withFiles, message, width)
-      if (visualBody === undefined) return withCard
-      if (withCard === visualBody) return withCard
-      return new VisualAssistantDisposalFrame(withCard, visualBody)
-    }
-    if (message.kind === 'thinking') {
-      // The unified Thinking disclosure card (plan §4/§13): COMPACT is
-      // the width-aware ThinkingCompactComponent — its rows truncate AT
-      // RENDER TIME to the current terminal width, so a resize keeps the
-      // fixed three-row geometry and never freezes a stale truncation
-      // (the message cache does not key on width). FULL stays a plain
-      // Text: the `🌊 Thinking` title plus the whole reasoning body
-      // (dim+italic so reasoning never reads like the assistant's actual
-      // output), wrapping normally per the Text/Markdown policy; the
-      // compact preview is never repeated next to the full body.
-      if (!expanded) {
-        return new ThinkingCompactComponent(message, this.expandHint(expandHint), this.iconStyle)
-      }
-      return expandedThinkingTextComponent(
-        message.text === '' ? undefined : sanitizeDisplayText(message.text),
-        this.iconStyle,
-      )
-    }
-    if (message.kind === 'system') {
-      // Form-aware surfaced Context: a known notice/relay/recall form owns a
-      // standalone presentation (producer summary, Agent message, Session
-      // recall). An image-bearing PTC row is the exception: a foreign declared
-      // form must still keep its ordered structured media on the generic
-      // Context path (the specialized rows paint flat text only), and the
-      // malformed/form-bearing row stays independent because carriage already
-      // requires a genuinely absent form.
-      if (isSurfacedContext(message) && !isPtcImageContext(message)) {
-        const kind = contextPresentationKind(message)
-        const rowOptions = {
-          message,
-          expanded,
-          expandHint: this.expandHint(expandHint),
-          iconStyle: this.iconStyle,
-          senderDisplayName: this.contextSenderDisplayNameOf(message),
-        }
-        if (kind === 'notice') return new NoticeContextRow(rowOptions)
-        if (kind === 'relay') {
-          return new RelayContextRow({
-            ...rowOptions,
-            geometry: {
-              thresholdRows: USER_MESSAGE_COMPACT_THRESHOLD_ROWS,
-              headRows: USER_MESSAGE_HEAD_ROWS,
-              tailRows: USER_MESSAGE_TAIL_ROWS,
-            },
-          })
-        }
-        if (kind === 'recall') return new RecallContextRow(rowOptions)
-      }
-      // Labeled entries are context injections: the row names the producer
-      // like the Web ContextInjectionRow (Context injection · label), with a notice
-      // form's one-line account on the folded row. Unlabeled entries keep
-      // the generic section marker.
-      if (message.label !== undefined) {
-        const row = new Container()
-        // The fold stores the icon SEMANTIC; the glyph resolves against the
-        // CURRENT icon style, so a live switch repaints already-folded rows.
-        // iconPrefix hides the separator entirely when the style hides the
-        // icon (minimal) — never a dangling leading space.
-        const icon = iconPrefix(message.icon ?? 'context-generic', this.iconStyle)
-        const label = sanitizedPhysicalLine(message.label)
-        if (expanded) {
-          const injectionHead = color.textMuted(`${icon}Context injection ${label}`)
-          row.addChild(new Text(injectionHead, 0, 0, undefined, layoutSelectionRowsForText(injectionHead)))
-          if (isPtcImageContext(message)) {
-            // The producer's structured content is the ONE display authority
-            // for an image-bearing PTC Context: text and images render in
-            // their original order, the flat text (which carries the same
-            // markers) is never painted beside it, and each image keeps its
-            // real source-occurrence ordinal for the existing /view-image
-            // path. Loader-less hosts record a metadata-only occurrence and
-            // paint the attachment marker without starting a read.
-            row.addChild(this.renderBlockSequence(
-              message.content,
-              text => new Text(color.textDim(sanitizeDisplayText(text)), 0, 0),
-              message,
-            ))
-          } else {
-            // Injected content stays dimmed like tool-card bodies: context is
-            // never mistaken for the assistant's actual output. XML-framed
-            // envelopes (the skill loader's `<skill_content>` body, the skill
-            // catalog and workspace instructions' `<system-reminder>` frame)
-            // render their parsed content line by line — never the raw tags
-            // (the same no-XML rule as the read/write/skill tool cards); a
-            // malformed skill envelope renders no body at all. Plain context
-            // text keeps the raw-body behavior.
-            const body = systemContextBody(message.text)
-            if (body === undefined) {
-              row.addChild(new Text(color.textDim(sanitizeDisplayText(message.text)), 0, 0))
-            } else {
-              for (const line of body) {
-                row.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
-              }
-            }
-          }
-        } else {
-          // The folded row shows the producer's one-line account, falling
-          // back to the skill envelope's instruction count (the tool-card
-          // `— N lines of instructions` suffix) when the row is a skill
-          // injection without a summary, so the fold still says something
-          // about what the model received.
-          const summary = message.summary === undefined
-            ? sanitizedPhysicalLine(skillFoldedPreview(message.text))
-            : ` — ${sanitizedPhysicalLine(message.summary)}`
-          // Folded rows truncate to one line: a long label/summary must not
-          // wrap the context row (same rule as folded thinking). The
-          // truncation uses the transcript CONTENT width (the gutter
-          // contract), so the baked line fits the paint width exactly and
-          // the row can never wrap.
-          const foldedContext = truncateToWidth(
-            color.textMuted(`${icon}Context injection ${label}${summary} (${this.expandHint(expandHint)} to expand)`),
-            width,
-            '…',
-          )
-          row.addChild(new Text(foldedContext, 0, 0, undefined, legacySelectionRowsForText(foldedContext)))
-        }
-        return row
-      }
-      const unwrapped = sanitizeDisplayText(systemContextBody(message.text)?.join('\n') ?? message.text)
-      const text = expanded
-        ? `${color.textMuted('§')} ${color.textDim(unwrapped)}`
-        : color.textMuted(`§ ${truncateToWidth(preview(unwrapped, 2), Math.max(1, width - 22), '…')} (${this.expandHint(expandHint)} to expand)`)
-      const rows = text.split('\n')
-      const prefixes = expanded
-        ? rows.map((_row, index) => (index === 0 ? 2 : 0))
-        : rows.map(() => 2)
-      return new Text(text, 0, 0, undefined, prefixedSelectionRows(rows, prefixes))
-    }
-    if (message.kind === 'summary') {
-      // Windowing: turns older than the display window collapse to one line.
-      const summaryText = color.textDim(sanitizeDisplayText(message.text))
-      return new Text(summaryText, 0, 0)
-    }
-    if (message.kind === 'compaction') {
-      // Compaction card (web CompactionItem parity): a title row with the
-      // shadowed item/token counts, expandable to the summary body. The
-      // running card shows "Compacting context…" until the summary lands.
-      // The title icon follows the icon style (hidden under minimal — the
-      // text and the error colour carry the state).
-      // A CORRELATED manual compaction is the combined owner of its `/compact`
-      // command (official CompactionCommandCard parity): the command's name
-      // joins the title and its outcome is the presentation fallback — the
-      // command's error text and settlement message must not disappear into
-      // the hidden row.
-      const command = message.sourceCommand
-      const commandOutcomeText = command?.outcome?.text === undefined ? undefined : sanitizeDisplayText(command.outcome.text)
-      const commandName = command?.name === null || command?.name === undefined ? '' : ` /${sanitizedPhysicalLine(command.name)}`
-      // The command's error KIND drives the failed state even when the
-      // normalized outcome omitted its text ('' = failed without a message)
-      // — a failed manual /compact must never title `Context compacted`.
-      const commandError = command !== undefined && command.outcome?.kind === 'error'
-        ? commandOutcomeText ?? ''
-        : undefined
-      const lead = iconLead('compaction', this.iconStyle)
-      const failed = commandError !== undefined
-        ? commandError
-        : message.error === undefined ? undefined : sanitizeDisplayText(message.error)
-      const title = failed !== undefined
-        ? color.error(`${lead}Compaction failed${commandName}`)
-        : message.running === true
-          ? color.textMuted(`${lead}Compacting context…${commandName}`)
-          : color.text(`${lead}Context compacted${commandName}`)
-      const counts = (message.items > 0 || message.tokens > 0)
-        ? `Compacted ${message.items} history item${message.items === 1 ? '' : 's'} (~${message.tokens} tokens)`
-        : ''
-      const card = new Container()
-      card.addChild(new Text(title, 0, 0, undefined, layoutSelectionRowsForText(title)))
-      if (expanded) {
-        if (counts !== '') {
-          const countsText = color.textDim(counts)
-          card.addChild(new Text(countsText, 0, 0, undefined, layoutSelectionRowsForText(countsText)))
-        }
-        if (message.text !== '') {
-          card.addChild(new Markdown(sanitizeDisplayText(message.text), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS))
-        } else if (failed !== undefined && failed !== '') {
-          card.addChild(new Text(color.error(failed), 0, 0))
-        }
-        const commandOutcome = commandOutcomeText
-        if (commandOutcome !== undefined && commandOutcome !== '' && commandOutcome !== failed) {
-          card.addChild(new Text(color.textDim(commandOutcome), 0, 0))
-        }
-      } else {
-        // ONE physical preview row: a multiline command outcome folds to its
-        // first line (the full body is the expanded presentation).
-        const outcomeFallback = commandOutcomeText ?? (failed !== undefined && failed !== '' ? failed : undefined)
-        const outcomePreview = outcomeFallback === undefined ? undefined : firstLine(outcomeFallback)
-        const parts = [counts, outcomePreview].filter(part => part !== '' && part !== undefined)
-        card.addChild(new Text(truncateToWidth(
-          color.textDim(`${parts.join(' — ')}${parts.length === 0 ? '' : ' '}(${this.expandHint(expandHint)} to expand)`),
-          width,
-          '…',
-        ), 0, 0))
-      }
-      return card
-    }
-    if (message.kind === 'workflow') {
-      // The Workflow card owns its Run/Phase disclosure (PR2 plan §7.1) —
-      // the generic secondary `expanded` never applies to it.
-      return this.renderWorkflowCard(message, width)
-    }
-    if (message.kind === 'command') {
-      // The Command-owned host card (post-PR166 plan §11): a real
-      // `kind: 'command'` node never routes through the generic Tool
-      // renderer. The row keeps the slash-command icon family and the
-      // status-pill vocabulary; a no-text success is the pill alone
-      // (never a synthetic "executed" body). Long outcomes stay operable:
-      // folded shows the ONE-LINE first-line preview, expanded renders the
-      // full body (markdown), and the fold is independent of any Thought
-      // root.
-      const card = new Container()
-      const title = message.name === null ? 'command' : `/${sanitizedPhysicalLine(message.name)}`
-      // The official args are the VERBATIM raw input INCLUDING the separator
-      // whitespace after the name (`parseCommand` keeps it), so the separator
-      // is never doubled: a verbatim leading space is kept, a spaceless
-      // fragment gets exactly one.
-      const rawArgs = message.args === null ? null : sanitizedPhysicalLine(message.args)
-      const args = rawArgs === null || rawArgs === '' ? ''
-        : /^[\s]/.test(rawArgs) ? rawArgs : ` ${rawArgs}`
-      const icon = iconPrefix('slash-command', this.iconStyle)
-      const pill = message.outcome === null
-        ? color.textDim('[running]')
-        : message.outcome.kind === 'error'
-          ? color.error('[error]')
-          : color.success('[ok]')
-      const headIdentity = color.textDim(`${icon}${title}${args}`)
-      const statusPart = ` ${pill}`
-      const visibleStatus = truncateToWidth(statusPart, width, '…')
-      const identityBudget = Math.max(0, width - visibleWidth(visibleStatus))
-      const visibleIdentity = identityBudget === 0 ? '' : truncateToWidth(headIdentity, identityBudget, '…')
-      // Header field regions (row 0): the title is the command NAME, the
-      // rendered args the ARGS field (anchors, not raw ordinals — the same
-      // rule as the Tool header). The OUTCOME is an anchor-only source while
-      // expanded (a markdown body has no provable column mapping); folded,
-      // its one-line preview row carries the exact geometry.
-      const outcomeText = message.outcome?.text === undefined ? undefined : sanitizeDisplayText(message.outcome.text)
-      const outcomePreview = outcomeText === undefined || outcomeText === '' ? undefined : firstLine(outcomeText)
-      {
-        const commandRegions: SearchSourceRegion[] = []
-        const nameStart = visibleWidth(icon)
-        const nameEnd = nameStart + visibleWidth(title)
-        if (nameEnd > nameStart) {
-          commandRegions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'command-field', field: 'name' }), anchorRow: 0, rowStart: 0, rowEnd: 1, columns: { startCol: nameStart, endCol: nameEnd }, enumerable: false })
-        }
-        if (args !== '') {
-          const argsStart = nameEnd
-          const argsEnd = argsStart + visibleWidth(args)
-          commandRegions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'command-field', field: 'args' }), anchorRow: 0, rowStart: 0, rowEnd: 1, columns: { startCol: argsStart, endCol: argsEnd }, enumerable: false })
-        }
-        if (!expanded && outcomePreview !== undefined) {
-          const previewStart = 2
-          const previewEnd = previewStart + visibleWidth(outcomePreview)
-          commandRegions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'command-field', field: 'outcome' }), anchorRow: 1, rowStart: 1, rowEnd: 2, columns: { startCol: previewStart, endCol: previewEnd }, enumerable: false })
-        }
-        if (commandRegions.length > 0) this.searchSourceRegionsByMessage.set(message, commandRegions)
-        else this.searchSourceRegionsByMessage.delete(message)
-      }
-      if (expanded) {
-        const commandHead = `${headIdentity}${statusPart}`
-        card.addChild(new Text(commandHead, 0, 0, undefined, layoutSelectionRowsForText(commandHead)))
-        const body = outcomeText ?? ''
-        if (body !== '') {
-          const outcomeColor = message.outcome?.kind === 'error' ? color.error : undefined
-          card.addChild(new Markdown(outcomeColor === undefined ? body : outcomeColor(body), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS))
-        }
-      } else {
-        const foldedCommandHead = `${visibleIdentity}${visibleStatus}`
-        card.addChild(new Text(foldedCommandHead, 0, 0, undefined, layoutSelectionRowsForText(foldedCommandHead)))
-        if (outcomePreview !== undefined) {
-          // A disclosure hint appears ONLY when content was actually cut
-          // (more lines than the preview, or a width truncation) — a fully
-          // visible one-line outcome stays clean. The hint's width is
-          // RESERVED up front, so a width cut still leaves the affordance
-          // visible instead of truncating it away with the preview tail.
-          const truncated = (outcomeText?.includes('\n') === true)
-            || visibleWidth(outcomePreview) > Math.max(0, width - 2)
-          const outcomeColor = message.outcome?.kind === 'error' ? color.error : color.textDim
-          const hint = truncated ? color.textDim(` (${this.expandHint(expandHint)} to expand)`) : ''
-          const previewBudget = hint === '' ? width : Math.max(2, width - visibleWidth(hint))
-          const preview = truncateToWidth(`  ${outcomeColor(outcomePreview)}`, previewBudget, '…')
-          const previewRow = truncateToWidth(`${preview}${hint}`, width, '…')
-          const previewEnd = Math.min(visibleWidth(previewRow), 2 + visibleWidth(outcomePreview))
-          card.addChild(new Text(previewRow, 0, 0, undefined, [{
-            kind: 'content',
-            spans: previewEnd > 2 ? [{ startCol: 2, endCol: previewEnd }] : [],
-            joinBefore: undefined,
-            owner: this,
-            row: 0,
-          }]))
-        }
-      }
-      return card
-    }
-    if (message.kind === 'tool' && message.origin === 'tool-not-started') {
-      // Host-owned TOOL_NOT_STARTED diagnostic: the assistant REQUESTED
-      // the tool but Harness never recorded it started. Never the
-      // executed-tool presentation — no `$ command`/diff/read preview, no
-      // [ok]/[running] pill, no ToolPresenter or extension renderer. The
-      // literal "not started" wording is the primary semantic label; the
-      // expanded body is the authoritative DSH recovery guidance.
-      const card = new Container()
-      const identity = message.name === '' || message.name === 'tool'
-        ? 'Tool request not started'
-        : `Tool request not started · ${sanitizedPhysicalLine(toolTitle(message.name))}`
-      card.addChild(new Text(color.error(truncateToWidth(identity, width, '…')), 0, 0))
-      if (expanded && message.result !== '') {
-        addContiguousTextRows(card, message.result.split('\n').map(line => color.textDim(sanitizeDisplayText(line))))
-      }
-      return card
-    }
-    // Tool card: the Web row-model header (design title + relativized args
-    // summary + status pill), with the result body when expanded. The whole
-    // header reads dim like every other intermediate step; only the status
-    // pill keeps its semantic color (ok/error/running).
-    const card = new Container()
-    const header = toolCardHeader(message.name, message.args, this.workspaceRoot)
-    // Display-only projection of the derived header: a tool name or arg that
-    // echoes model/Host text can never carry a terminal control into the row.
-    const headerTitle = sanitizedPhysicalLine(header.title)
-    const headerSummary = sanitizedPhysicalLine(header.summary)
-    const action = compactToolPresentation(message.name, message.args, message.result, {
-      isError: message.status === 'error',
-      ...(message.error === undefined ? {} : { error: message.error }),
-    })
-    const callPreview = parseCallPreview(message.name, message.args)
-    const isPatchEdit = message.name === 'edit' || message.name === 'apply_patch'
-    const patchLocationsCount = message.name === 'apply_patch' ? applyPatchLocationsCount(message.args) : 0
-    // A settled Edit/Apply patch's structured result is the applied-diff
-    // source for both the folded preview and the expanded body. Other cards
-    // keep the existing result-presenter path below; running/error cards use
-    // call preview.
-    const editResultView = isPatchEdit && message.status === 'ok'
-      ? this.toolResultView(message)
-      : undefined
-    const resultViewForEdit = editResultView?.card === 'diff' ? editResultView : undefined
-    const patchStoppedMeta = message.name === 'apply_patch'
-      && message.status === 'ok'
-      && typeof message.meta === 'object'
-      && message.meta !== null
-      && !Array.isArray(message.meta)
-      && (message.meta as Record<string, unknown>).stopped === true
-    const patchStopped = message.name === 'apply_patch'
-      && message.status === 'ok'
-      && ((editResultView?.card === 'diff' && editResultView.title === 'Apply patch (stopped)') || patchStoppedMeta)
-    const editDiffs = isPatchEdit
-      ? resultViewForEdit !== undefined
-        ? resultViewForEdit.diffs
-        : message.name === 'apply_patch' && patchStopped
-          ? undefined
-          : callPreview?.kind === 'diff'
-            ? callPreview.diffs
-            : undefined
-      : undefined
-    const diffBody = isPatchEdit
-      ? editDiffs
-      : callPreview?.kind === 'diff'
-        ? callPreview.diffs
-        : undefined
-    const statsDiffs = isPatchEdit && message.status !== 'error' ? editDiffs : undefined
-    const diffStats = statsDiffs === undefined ? undefined : summarizeDiffs(statsDiffs)
-    const diffStatsLabel = diffStats === undefined
-      ? ''
-      : [
-          diffStats.added > 0 ? `+${diffStats.added}` : '',
-          diffStats.removed > 0 ? `-${diffStats.removed}` : '',
-        ].filter(part => part !== '').join(' ')
-    const structuredEditDiff = isPatchEdit && message.status === 'ok' && resultViewForEdit?.card === 'diff'
-    // Action identities use a dot separator (`Send message · child-1`) while
-    // the existing Web-style rows retain their historical space separator.
-    const summary = headerSummary === '' ? '' : action !== undefined ? ` · ${headerSummary}` : ` ${headerSummary}`
-    // The glyph resolves through the icon registry against the CURRENT
-    // style; iconPrefix drops the separator when the style hides the icon
-    // (minimal) — the header starts directly with the title.
-    const icon = iconPrefix(toolIconSemantic(message.name), this.iconStyle)
-    const pill = message.status === 'ok'
-      ? color.success('[ok]')
-      : message.status === 'error'
-        ? color.error('[error]')
-        : color.textDim('[running]')
-    const headIdentity = color.textDim(`${icon}${headerTitle}${summary}`)
-    const statusPart = ` ${pill}`
-    const statsPart = diffStatsLabel === '' ? '' : `  ${color.textDim(diffStatsLabel)}`
-    const head = `${headIdentity}${statusPart}${statsPart}`
-    // Header field regions (row 0): the design title is the tool NAME (a
-    // direct projection) and the rendered summary is its ARGS. The rendered
-    // summary is a PRESENTER projection of the raw args (description-preferred,
-    // relativized, …), so it anchors but can never prove a raw args ordinal.
-    // The body/result has no provable mapping either: it anchors the card top.
-    {
-      const toolRegions: SearchSourceRegion[] = []
-      const nameStart = visibleWidth(icon)
-      const nameEnd = nameStart + visibleWidth(headerTitle)
-      if (nameEnd > nameStart) {
-        // `header.title` is a DESIGN TITLE (`web_search` → `Search`,
-        // unknown → `Tool call`), not the raw name: anchor only.
-        toolRegions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'tool-field', field: 'name' }), anchorRow: 0, rowStart: 0, rowEnd: 1, columns: { startCol: nameStart, endCol: nameEnd }, enumerable: false })
-      }
-      if (headerSummary !== '') {
-        const argsStart = nameEnd + visibleWidth(action !== undefined ? ' · ' : ' ')
-        const argsEnd = argsStart + visibleWidth(headerSummary)
-        toolRegions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'tool-field', field: 'args' }), anchorRow: 0, rowStart: 0, rowEnd: 1, columns: { startCol: argsStart, endCol: argsEnd }, enumerable: false })
-      }
-      if (toolRegions.length > 0) this.searchSourceRegionsByMessage.set(message, toolRegions)
-    }
-    const visibleStatus = truncateToWidth(statusPart, width, '…')
-    const identityBudget = Math.max(0, width - visibleWidth(visibleStatus))
-    const visibleIdentity = identityBudget === 0 ? '' : truncateToWidth(headIdentity, identityBudget, '…')
-    const headWithoutStats = `${visibleIdentity}${visibleStatus}`
-    const statsBudget = Math.max(0, width - visibleWidth(headWithoutStats))
-    const singleLineHead = statsPart === '' || statsBudget === 0
-      ? headWithoutStats
-      : `${headWithoutStats}${truncateToWidth(statsPart, statsBudget, '…')}`
-    const expandedHead = isPatchEdit || isLocalShellCard(message) ? singleLineHead : head
-    // LOCAL `!`/`!!` shell cards read the master expand switch (plan §5.3),
-    // never the unbounded turn marker: collapsed by default so a long log
-    // cannot fill the TUI, expanded only while the expand switch is on.
-    const localShell = isLocalShellCard(message)
-    if (expanded) {
-      // Action headers and payloads are live width-aware components; every
-      // other host card keeps its existing Text path and cache behavior.
-      card.addChild(action === undefined
-        ? new Text(expandedHead, 0, 0, undefined, layoutSelectionRowsForText(expandedHead))
-        : new CompactTextPreview(head, 1, ''))
-      // An explicitly expanded card renders diff bodies in full; the
-      // default recent-turn view caps them (kimi parity). The flag is
-      // the FULL REVEAL: the per-card override (the fullscreen secondary
-      // disclosure) or any REGULAR Focus expanded root — a capped diff in
-      // regular mode would have no mouse affordance to open it.
-      this.renderToolBody(card, message, fullReveal, editResultView, editDiffs, patchLocationsCount, patchStopped)
-      if (localShell) {
-        const submission = this.localShellSubmissionOf(message)
-        if (submission !== undefined) {
-          const headline = submission.kind === 'uncertain'
-            ? 'Session submission uncertain — do not retry automatically'
-            : 'Session submission not written'
-          card.addChild(new Text(color.textDim(`${headline}\n${sanitizeDisplayText(submission.reason)}`), 0, 0))
-        }
-      }
-    } else {
-      if (action !== undefined) {
-        // Action cards deliberately keep the stable header separate from the
-        // payload. CompactTextPreview wraps/truncates at render time, so this
-        // same cached card remains correct after every resize.
-        card.addChild(new CompactTextPreview(head, 1, ''))
-        if (action.payload !== undefined && action.payload !== '') {
-          card.addChild(new CompactTextPreview(color.textDim(sanitizeDisplayText(action.payload)), 2, '  '))
-        }
-        if (action.result !== undefined && action.result !== '') {
-          const actionResult = sanitizeDisplayText(action.result)
-          const result = message.status === 'error' ? color.error(actionResult) : color.textDim(actionResult)
-          card.addChild(new CompactTextPreview(result, 1, '  '))
-        }
-        return card
-      }
-      // Folded cards render 2–3 rows instead of one cramped line: the header
-      // row, then the call preview (bash `$ command` / edit-write diff —
-      // kimi parity: the command and the change are visible without
-      // expanding), then the result preview. Read cards keep the envelope
-      // summary (`— N lines`), never a dump of the raw XML. Every row
-      // truncates to the terminal width, so a folded block never wraps.
-      // LOCAL `!`/`!!` shell cards get their OWN folded layout: the header,
-      // the single command row and one settled outcome row. The retained
-      // bounded output is reachable through the existing card expansion.
-      if (localShell) {
-        this.renderLocalShellFolded(card, message, singleLineHead, width)
-        return card
-      }
-      const rows: string[] = []
-      const rowPrefixes: Array<{ prefix: number; kind: 'content' | 'layout' | 'legacy' }> = []
-      const pushRow = (text: string, prefix = 0, kind: 'content' | 'layout' | 'legacy' = 'content'): void => {
-        rows.push(text)
-        rowPrefixes.push({ prefix, kind })
-      }
-      // The header already carries friendly summaries (todo counts, web
-      // query/url via SUMMARY_KEYS, skill name via the first string arg),
-      // so the folded preview only adds a tool identity when the header
-      // summary is empty (e.g. an arg shape the generic derivation cannot
-      // read). Web/skill/todo never need it — their headers are friendly.
-      const foldedCall = headerSummary === '' ? sanitizedPhysicalLine(foldedCallPreview(message.name, message.args)) : ''
-      const timelineReceipt = message.status === 'ok' ? parseTimelineReceipt(message.meta) : undefined
-      let resultPreview: string
-      if (message.name === 'read') {
-        resultPreview = readFoldedPreview(message.result)
-      } else if (message.name === 'write') {
-        // The write tool's result is an XML confirmation envelope
-        // (`<path>…</path> <type>…</type> <content>Updated file</content>`,
-        // no content echo). The folded row shows the verb (` — Updated`),
-        // never the raw envelope — the same no-XML rule as read cards; a
-        // malformed envelope shows no preview at all.
-        resultPreview = writeFoldedPreview(message.result)
-      } else if (message.name === 'skill') {
-        // The skill tool's result is a `<skill_content>` instruction block.
-        // The folded row shows the instruction size (` — N lines of
-        // instructions`); the header already carries `skill · <name>`.
-        resultPreview = skillFoldedPreview(message.result)
-      } else if (message.name === 'read_image') {
-        // read_image's result is a `<path>/<type>image/<content>` envelope
-        // (the companion block is the image payload, never text). The
-        // folded row shows the content summary (e.g. ` — PNG image ·
-        // 800x600 px`), never the raw envelope.
-        resultPreview = imageFoldedPreview(message.result)
-      } else if (isVisualToolName(message.name)) {
-        // The three visual tools carry machine blocks (the projected
-        // `visual-ref-v2:` line, the chart/SVG fact and present_visual's
-        // `visual-published-v1:` receipt) beside their human text. The folded
-        // preview reads the SAME source-aware projection as the expanded body,
-        // so no machine line ever appears in one row of the folded card.
-        const human = humanFacingVisualResult({
-          toolName: message.name,
-          blocks: message.resultBlocks,
-          text: message.result,
-        })
-        resultPreview = human.text === '' ? '' : ` — ${preview(human.text, RESULT_PREVIEW_LINES)}`
-      } else if (message.name === 'ask_user_question') {
-        // The folded preview never shows the raw `{"answers":[…]}` JSON the
-        // tool's render text carries (Web AskQuestionRow parity): the
-        // answered-count summary replaces it when parseable. A FAILED call
-        // shows no summary at all (its error identity is the verdict), and
-        // an unparseable result shows no preview either — the no-JSON
-        // contract holds even for malformed text.
-        const summary = message.error === undefined ? askAnswersSummary(this.questionAnswerText(message)) : undefined
-        resultPreview = summary === undefined ? '' : ` — ${summary}`
-      } else if (GOAL_TOOL_NAMES.has(message.name)) {
-        // Same rule for the goal family: the folded preview summarizes the
-        // `{"goal":…}` result (`phase active · revision 3 · 2/6 rounds`,
-        // `no goal set`) instead of dumping raw JSON; failed calls and
-        // unparseable results show no preview.
-        const summary = message.error === undefined ? goalResultSummary(message.result) : undefined
-        resultPreview = summary === undefined ? '' : ` — ${summary}`
-      } else if (FOLDED_JSON_RESULT_TOOLS.has(message.name)) {
-        // Web parity: the folded row never shows the result JSON. The TUI
-        // keeps its result-preview row but shows a parsed summary (schedule/
-        // cordis: derived phrases) — and NO preview at all when nothing can be
-        // derived, never raw JSON.
-        // A failed call's summary doubles as its error identity (e.g. a
-        // schedule error object's code), so it is NOT suppressed.
-        const summary = foldedResultSummaryFor(message.name, message.result)
-        resultPreview = summary === undefined || summary === '' ? '' : ` — ${summary}`
-      } else if (timelineReceipt !== undefined) {
-        resultPreview = timelineFoldedPreview(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())
-      } else if (XML_ENVELOPE_RESULT_TOOLS.has(message.name) && message.result.trimStart().startsWith('<')) {
-        // Defensive: every XML-envelope tool above (read/write/skill/
-        // read_image) has its own parser branch, so this arm only fires
-        // when a NEW envelope tool is added without registering its parser
-        // here. Register it in XML_ENVELOPE_RESULT_TOOLS and add the
-        // branch — never let an envelope fall through to the raw preview.
-        resultPreview = ''
-      } else {
-        resultPreview = message.result === ''
-          ? ''
-          : ` — ${preview(message.result, RESULT_PREVIEW_LINES)}`
-      }
-      if (structuredEditDiff) resultPreview = ''
-      if (patchStopped) resultPreview = ' — stopped (partial)'
-      // Display-only projection of the folded result preview: captured
-      // terminal stdout keeps whitelisted SGR, every other external result is
-      // plain text. Never applied to the theme-painted head rows. For captured
-      // terminal streams the order is load-bearing:
-      //   1. project the FULL result first — a lone CR is a zero-width control
-      //      raw but a visible space after the log policy, so previewing raw
-      //      text would under-measure the folded row and let CR records widen
-      //      it past the single-row budget;
-      //   2. fold the SAFE LF records into the preview;
-      //   3. re-project the SHORTENED preview so the app-owned reset rides at
-      //      its tail (the full-log reset was cut away), then fold any
-      //      residual break the policy introduced.
-      if (resultPreview !== '') {
-        if (TERMINAL_RESULT_TOOLS.has(message.name)) {
-          const logged = sanitizeDisplayLog(message.result)
-          const folded = logged === '' ? '' : ` — ${preview(logged, RESULT_PREVIEW_LINES)}`
-          resultPreview = sanitizeDisplayLog(folded).replace(/[\r\n]+/g, ' ')
-        } else {
-          resultPreview = sanitizedPhysicalLine(resultPreview)
-        }
-      }
-      const callHead = foldedCall === '' ? '' : foldedCall
-      const headWithPreview = `${expandedHead}${callHead}${resultPreview}`
-      if (callPreview?.kind === 'bash' && callPreview.command !== '') {
-        // The command row owns the result preview's separate line (kimi
-        // ShellExecution layout), so the head row carries no result text.
-        pushRow(truncateToWidth(`${head}${callHead}`, width, '…'), 0, 'layout')
-        const commandLines = sanitizeDisplayText(callPreview.command).split('\n')
-        const shown = commandLines.slice(0, FOLDED_COMMAND_LINES)
-        const prompt = color.shellMode('$ ')
-        const indent = '  '
-        const contentWidth = Math.max(1, width - visibleWidth(indent) - visibleWidth(prompt))
-        pushRow(`${indent}${prompt}${truncateToWidth(color.textDim(shown[0] ?? ''), contentWidth, '…')}`, visibleWidth(indent) + visibleWidth(prompt))
-        for (const line of shown.slice(1)) {
-          pushRow(`${indent}${' '.repeat(visibleWidth(prompt))}${truncateToWidth(color.textDim(line), contentWidth, '…')}`, visibleWidth(indent) + visibleWidth(prompt))
-        }
-        if (commandLines.length > FOLDED_COMMAND_LINES) {
-          pushRow(color.textDim(`${indent}… ${commandLines.length - FOLDED_COMMAND_LINES} more command lines (${this.expandHint(expandHint)} to expand)`), 2)
-        }
-        // The result preview gets its own row so the command never shares a
-        // line with output (kimi ShellExecution layout).
-        if (resultPreview !== '') {
-          pushRow(color.textDim(`  ${resultPreview}`), 2)
-        }
-      } else if (diffBody !== undefined && diffBody.length > 0) {
-        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
-        for (const diffRow of renderDiffViewRows(diffBody, this.workspaceRoot, {
-          maxLines: FOLDED_DIFF_LINES,
-          expandHint: `${this.expandHint(expandHint)} to expand`,
-          headerMode: message.name === 'apply_patch'
-            ? diffBody.length === 1 && patchLocationsCount <= 1 ? 'none' : 'full'
-            : message.name === 'edit'
-              ? diffBody.length === 1 ? 'none' : 'stats-only'
-              : 'full',
-        })) {
-          if (diffRow.kind === 'layout') pushRow(`  ${diffRow.line}`, 0, 'layout')
-          else pushRow(`  ${diffRow.line}`, 2 + diffRow.prefixWidth)
-        }
-      } else if (structuredEditDiff) {
-        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
-      } else {
-        pushRow(truncateToWidth(headWithPreview, width, '…'), 0, 'legacy')
-      }
-      const foldedSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
-        const meta = rowPrefixes[index]!
-        if (meta.kind === 'layout' || meta.kind === 'legacy') {
-          return { kind: meta.kind, spans: [], joinBefore: undefined, owner: this, row: index }
-        }
-        const width = visibleWidth(row)
-        // A folded diff/command source blank paints only its gutter/prefix.
-        // It is still a real source line and must contribute a hard newline.
-        return width <= meta.prefix
-          ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
-          : { kind: 'content', spans: [{ startCol: meta.prefix, endCol: width }], joinBefore: undefined, owner: this, row: index }
-      })
-      card.addChild(new Text(rows.join('\n'), 0, 0, undefined, foldedSelectionRows))
-    }
-    // PTC nested sub-calls (`tool/ptc-dispatch` events): recursively
-    // attached to the parent card, never top-level surface items. The child
-    // tree is ALWAYS visible under the parent — the root Code disclosure
-    // only controls the run_code program/details, never the sub-calls. The
-    // hit rows are recorded at render time (the renderer owns the exact
-    // layout) and consumed by the fullscreen click map.
-    if (message.subCalls !== undefined && message.subCalls.length > 0) {
-      const hits: Array<{ top: number; height: number; subCallId: string }> = []
-      const regions: SearchSourceRegion[] = []
-      let row = 0
-      let total = 0
-      for (const child of message.subCalls) {
-        const rows = this.renderSubCall(card, child, width, 2, hits, regions, row, [child.subCallId ?? ''], expanded, 0)
-        row += rows
-        total += rows
-      }
-      this.subCallHitsByMessage.set(message, { hits, regions, total })
-    }
-    return card
-  }
-
-  /** One PTC nested sub-call row group inside its parent tool card. The
-   * child reuses the ordinary tool-card header semantics (toolCardHeader +
-   * status pill + icon); its body (the raw result text) is hidden unless
-   * the user expanded THIS child (per-subCallId disclosure, default
-   * collapsed). Grandchildren stay visible regardless of the parent
-   * child's body disclosure. Returns the number of rows rendered and
-   * records the header hit row. */
-  private renderSubCall(
-    card: Container,
-    child: Extract<TranscriptMessage, { kind: 'tool' }>,
-    width: number,
-    indent: number,
-    hits: Array<{ top: number; height: number; subCallId: string }>,
-    regions: SearchSourceRegion[],
-    row: number,
-    path: readonly string[],
-    rootExpanded: boolean,
-    depth: number,
-  ): number {
-    if (depth >= PTC_MAX_DEPTH) return 0
-    let rows = 1
-    const header = toolCardHeader(child.name, child.args, this.workspaceRoot)
-    let subTitle = sanitizedPhysicalLine(header.title)
-    let subSummary = sanitizedPhysicalLine(header.summary)
-    // The DISPLAY status: the durable lifecycle status plus the alpha.2
-    // terminal contract (a trailing [exit code: N] / [killed by signal:
-    // ...] marker renders a bash/pwsh child failed even when the tool call
-    // settled normally; a preceding truncation notice does not affect the
-    // official parseExitStatus).
-    const displayStatus = subCallDisplayStatus(child)
-    const pill = displayStatus === 'ok'
-      ? color.success('[ok]')
-      : displayStatus === 'error'
-        ? color.error('[error]')
-        : color.textDim('[running]')
-    // Per-child disclosure: fullscreen is mouse-owned (click the header
-    // row); regular mode follows the root disclosure (Ctrl+O) with a
-    // bounded preview while the root stays collapsed.
-    const bodyExpanded = this.fullscreen === undefined
-      ? rootExpanded
-      : this.subCallExpanded.has(child.subCallId ?? '') || this.forcesSubCallExpandedTemporarily(child.subCallId ?? '')
-    const disclosure = bodyExpanded ? '▼' : '▶'
-    const icon = iconPrefix(toolIconSemantic(child.name), this.iconStyle)
-    const pad = ' '.repeat(indent)
-    const timelineReceipt = child.status === 'ok' ? parseTimelineReceipt(child.meta) : undefined
-    const receiptDelta = timelineReceipt === undefined
-      ? ''
-      : ` · ${timelineReceiptDelta(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())}`
-    if (timelineReceipt !== undefined) {
-      // Long raw arguments must not hide the frozen receipt delta or the
-      // status pill at the right edge; budget the title/summary around them.
-      const fixed = visibleWidth(`${pad}${disclosure} ${icon}`) + visibleWidth(`${receiptDelta} ${pill}`)
-      const budget = Math.max(0, width - fixed)
-      if (visibleWidth(subTitle) + (subSummary === '' ? 0 : visibleWidth(subSummary) + 1) > budget) {
-        if (visibleWidth(subTitle) >= budget) {
-          subTitle = truncateToWidth(subTitle, Math.max(1, budget), '…')
-          subSummary = ''
-        } else {
-          subSummary = truncateToWidth(subSummary, Math.max(0, budget - visibleWidth(subTitle) - 1), '…')
-        }
-      }
-    }
-    const head = color.textDim(`${disclosure} ${icon}${subTitle}${subSummary === '' ? '' : ` ${subSummary}`}${receiptDelta}`)
-    const subHeadRow = truncateToWidth(`${pad}${head} ${pill}`, width, '…')
-    card.addChild(new Text(subHeadRow, 0, 0, undefined, prefixedSelectionRows([subHeadRow], [visibleWidth(pad)])))
-    hits.push({ top: row, height: 1, subCallId: child.subCallId ?? '' })
-    // Proven regions for this child's fields. Header row: the title is the
-    // tool NAME and the summary its ARGS; the executed `$ command` row below is
-    // a SECOND projection of args and is deliberately NOT a region (the header
-    // summary is the provable primary display). Result rows are one body
-    // region with no column split.
-    const headerRow = row
-    const nameStart = indent + visibleWidth(`${disclosure} ${icon}`)
-    const nameEnd = nameStart + visibleWidth(subTitle)
-    if (nameEnd > nameStart) {
-      // `header.title` is a design title, not the raw sub-call name: anchor only.
-      regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'name' }), anchorRow: headerRow, rowStart: headerRow, rowEnd: headerRow + 1, columns: { startCol: nameStart, endCol: nameEnd }, enumerable: false })
-    }
-    if (subSummary !== '') {
-      const argsStart = nameEnd + 1
-      const argsEnd = argsStart + visibleWidth(subSummary)
-      // Presenter summary of the raw args: anchor only, never enumerate.
-      regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'args' }), anchorRow: headerRow, rowStart: headerRow, rowEnd: headerRow + 1, columns: { startCol: argsStart, endCol: argsEnd }, enumerable: false })
-    }
-    if (bodyExpanded) {
-      // bash/pwsh: the executed command row — the header summary prefers
-      // the description, so the real command must never be lost.
-      const command = terminalCommand(child.name, child.args)
-      if (command !== '') {
-        const commandPrefix = `${pad}  ${shellPrompt(child.name)}`
-        const commandRow = truncateToWidth(`${commandPrefix}${color.textDim(sanitizedPhysicalLine(command))}`, width, '…')
-        card.addChild(new Text(commandRow, 0, 0, undefined, prefixedSelectionRows([commandRow], [visibleWidth(commandPrefix)])))
-        rows += 1
-      }
-      // A sub-call with a PRESENTER generic body (the official plan-review
-      // call among them) shows that content exactly like the top-level card
-      // would: the presenter is the ONE card-presentation authority on both
-      // levels, so a running exit_plan_mode child is readable before it
-      // settles (the plan body lives in the call arguments, not the result).
-      const callView = isVisualToolName(child.name) ? undefined : this.present?.call(child.name, child.args)
-      if (callView !== undefined && callView.card === 'generic' && (callView.content?.length ?? 0) > 0) {
-        const contentStart = row + rows
-        let contentRows = 0
-        // The body WRAPS at the nested content width (the top-level generic
-        // card's `Text` does the same): a long plan paragraph must never lose
-        // its tail to a one-line truncation — the reading step has to reach the
-        // complete plan, including its last words. One Text per block carries
-        // a local prewrap group identity so a soft-wrapped fragment joins back
-        // to its real source row instead of becoming a hard row. (X081.)
-        const contentWidth = Math.max(1, width - visibleWidth(pad) - 2)
-        const bodyPrefix = `${pad}  `
-        for (const block of callView.content ?? []) {
-          const body = block.type === 'text' ? block.text : blockDisplayText(block)
-          const bodyLines: string[] = []
-          const bodyMetadata: RowSelectionMeta[] = []
-          let carryJoin = ''
-          const logicalLines = sanitizeDisplayText(body).split('\n')
-          for (let lineIndex = 0; lineIndex < logicalLines.length; lineIndex++) {
-            const line = logicalLines[lineIndex]!
-            // The base presentation created one Text per prewrapped fragment;
-            // a pure empty fragment painted no row. Keep that omission at this
-            // production seam while retaining the per-block Text and its carry.
-            if (line === '') continue
-            const initialJoin = lineIndex === 0 ? undefined : '\n'
-            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin, carryJoin)
-            carryJoin = wrapped.carryJoin
-            for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
-              const trace = wrapped.selection[wrappedIndex]!
-              const styled = color.textDim(wrapped.lines[wrappedIndex]!)
-              if (styled === '') continue
-              const bodyRow = `${bodyPrefix}${styled}`
-              bodyLines.push(bodyRow)
-              const bodyWidth = visibleWidth(bodyRow)
-              const prefixWidth = visibleWidth(bodyPrefix)
-              const kind = trace.kind === 'layout'
-                ? 'layout'
-                : bodyWidth <= prefixWidth
-                  ? 'blank'
-                  : 'content'
-              bodyMetadata.push({
-                kind,
-                spans: kind === 'content' ? [{ startCol: prefixWidth, endCol: bodyWidth }] : [],
-                joinBefore: trace.joinBefore,
-                owner: this,
-                row: bodyMetadata.length,
-              })
-              contentRows += 1
-            }
-          }
-          if (bodyLines.length > 0) {
-            card.addChild(new Text(bodyLines.join('\n'), 0, 0, undefined, bodyMetadata))
-          }
-        }
-        if (contentRows > 0) {
-          // The presenter body is a projection of the call arguments; anchor
-          // it as the child's args region (never enumerated — the header
-          // summary already owns the enumerable args cells).
-          regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'args' }), anchorRow: contentStart, rowStart: contentStart, rowEnd: contentStart + contentRows, enumerable: false })
-          rows += contentRows
-        }
-      }
-      if (timelineReceipt !== undefined) {
-        const resultStart = row + rows
-        const receiptLines = timelineReceiptBodyLines(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())
-        regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'result' }), anchorRow: resultStart, rowStart: resultStart, rowEnd: resultStart + receiptLines.length, enumerable: false })
-        const resultPrefix = `${pad}  `
-        for (const line of receiptLines) {
-          const resultRow = truncateToWidth(`${resultPrefix}${color.textDim(sanitizeDisplayText(line))}`, width, '…')
-          card.addChild(new Text(resultRow, 0, 0, undefined, prefixedSelectionRows([resultRow], [visibleWidth(resultPrefix)])))
-          rows += 1
-        }
-      } else if (isVisualToolName(child.name)) {
-        const resultStart = row + rows
-        const rendered = this.renderVisualChildBody(card, child, width, indent, bodyExpanded)
-        regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'result' }), anchorRow: resultStart, rowStart: resultStart, rowEnd: resultStart + rendered, enumerable: false })
-        rows += rendered
-      } else if (toolRowProjectsImages(child) || child.result !== '') {
-        const resultStart = row + rows
-        const resultLines = subCallResultLines(child)
-        // Result lines are truncated to the width: a dropped match would shift
-        // every later raw ordinal. Anchor the body, never enumerate.
-        regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'result' }), anchorRow: resultStart, rowStart: resultStart, rowEnd: resultStart + resultLines.length, enumerable: false })
-        // The projection already sanitized every line: terminal stdout keeps the
-        // whitelisted SGR (`sanitizeDisplayLog`), plain text and image identity
-        // are escape-free. Re-projecting here with `sanitizedPhysicalLine` would
-        // strip that SGR and change the established terminal-output contract.
-        const resultPrefix = `${pad}  `
-        for (const line of resultLines) {
-          const resultRow = truncateToWidth(`${resultPrefix}${color.textDim(line)}`, width, '…')
-          card.addChild(new Text(resultRow, 0, 0, undefined, prefixedSelectionRows([resultRow], [visibleWidth(resultPrefix)])))
-          rows += 1
-        }
-      }
-    }
-    if (child.subCalls !== undefined) {
-      for (const grand of child.subCalls) {
-        rows += this.renderSubCall(card, grand, width, indent + 2, hits, regions, row + rows, [...path, grand.subCallId ?? ''], rootExpanded, depth + 1)
-      }
-    }
-    return rows
-  }
-
   /** The block-relative row spans of every PTC sub-call header inside one
    * tool card, mirroring {@link renderSubCall}'s layout exactly (header
    * row, then the expanded body rows, then grandchildren). Keyed by the
@@ -20873,1147 +19226,6 @@ export class TuiApp {
     this.subCallExpandedRevision += 1
     this.clearFocusLiveHeightState()
     this.rebuildMessages()
-  }
-
-  /**
-   * M7: present one message through the plugin renderer registry. Returns
-   * the compiled component, or undefined (host fallback). The tool branch
-   * uses the keyed tool renderer; other kinds use the message chain.
-   * @param message - the transcript message.
-   * @param boundary - the fold boundary (the snapshot's expanded state).
-   */
-  private renderThroughExtensions(
-    message: TranscriptMessage,
-    expanded: boolean,
-  ): { component: Component; rendererId: string } | undefined {
-    const registry = this.renderers
-    if (registry === undefined) return undefined
-    const snapshot = semanticSnapshotOf(message)
-    if (snapshot === undefined) return undefined
-    if (snapshot.kind === 'tool' && snapshot.tool !== undefined) {
-      // The tool snapshot's expanded state is the SAME effective rule the
-      // host renderer uses (the secondary-disclosure rule) — a plugin
-      // renderer must never see a recent tool as expanded inside an open
-      // Thought when the host keeps it compact (review finding).
-      const tool = { ...snapshot.tool, expanded }
-      const compiled = new Map<string, Component>()
-      const rendered = registry.renderToolOwned(tool, (id, owner, error) => this.rendererError?.({ id, error, slot: 'tool', owner }), (id, owner, view) => {
-        const component = this.compileExtensionViewIsolated(view, id, owner, 'tool')
-        if (component === undefined) return false
-        compiled.set(id, component)
-        return true
-      })
-      if (rendered === undefined) return undefined
-      const component = compiled.get(rendered.rendererId) ?? this.compileExtensionViewIsolated(rendered.view, rendered.rendererId, rendered.owner, 'tool')
-      if (component === undefined) return undefined
-      // P1-08: a SUCCESSFUL render clears the renderer's failure record.
-      this.rendererRecovered?.({ id: rendered.rendererId, slot: 'tool', owner: rendered.owner })
-      return { component, rendererId: rendered.rendererId }
-    }
-    const compiled = new Map<string, Component>()
-    const rendered = registry.renderMessageOwned(snapshot, (id, owner, error) => this.rendererError?.({ id, error, slot: 'message', owner }), (id, owner, view) => {
-      const component = this.compileExtensionViewIsolated(view, id, owner, 'message')
-      if (component === undefined) return false
-      compiled.set(id, component)
-      return true
-    })
-    if (rendered === undefined) return undefined
-    const component = compiled.get(rendered.rendererId) ?? this.compileExtensionViewIsolated(rendered.view, rendered.rendererId, rendered.owner, 'message')
-    if (component === undefined) return undefined
-    // P1-08: a SUCCESSFUL render clears the renderer's failure record.
-    this.rendererRecovered?.({ id: rendered.rendererId, slot: 'message', owner: rendered.owner })
-    return { component, rendererId: rendered.rendererId }
-  }
-
-  /**
-   * M7 (P1-07): compile a renderer-returned view INSIDE the per-renderer
-   * isolation boundary. `RendererRegistry.render*` catches throws from
-   * `record.render()`, but the returned view's compilation is a separate
-   * hostile surface (a throwing `spans` getter, a broken tree shape) — a
-   * compile failure must ABDICATE to the host card (undefined) like a
-   * render throw, never escape into the render path. The failure is
-   * recorded through the same bounded health sink.
-   */
-  private compileExtensionViewIsolated(view: ExtensionView, rendererId: string, owner: string, slot?: 'message' | 'tool'): Component | undefined {
-    try {
-      return compileView(view).component
-    } catch (error) {
-      this.rendererError?.({ id: rendererId, error, slot, owner })
-      return undefined
-    }
-  }
-
-  /**
-   * The expanded card's terminal-command row: `$ cmd` (bash) or `PS> cmd`
-   * (pwsh) in the shell prompt token, dimmed (kimi ShellExecution parity —
-   * the folded card shows the command; the expanded body must not drop
-   * it). Multi-line commands render every line under the prompt. No-op for
-   * an empty command.
-   * @param card - the card container to fill.
-   * @param command - the command text.
-   * @param prompt - the shell prompt token (`$ ` or `PS> `).
-   */
-  private addTerminalCommandRow(card: Container, command: string, prompt: string): void {
-    if (command === '') return
-    const styledPrompt = color.shellMode(prompt)
-    const lines = sanitizeDisplayText(command).split('\n')
-    const rows: string[] = []
-    const prefixes: number[] = []
-    for (const [index, line] of lines.entries()) {
-      const prefix = index === 0 ? styledPrompt : ' '.repeat(visibleWidth(styledPrompt))
-      rows.push(`${prefix}${color.textDim(line)}`)
-      prefixes.push(visibleWidth(prefix))
-    }
-    addContiguousTextRows(card, rows, prefixes)
-  }
-
-  /**
-   * The folded (collapsed) layout of a LOCAL `!`/`!!` shell card: at most
-   * three physical rows — the card head, the `$ command` row, and (settled
-   * only) one authoritative outcome row. A running card never paints a fake
-   * live output; the retained bounded streams stay in the expanded body.
-   * The capture layer is untouched — this is display policy only.
-   * @param card - the card container to fill.
-   * @param message - the local shell tool message (name 'shell', unbounded
-   *   turn — see {@link isLocalShellCard}).
-   * @param head - the already-rendered card head line.
-   */
-  private renderLocalShellFolded(
-    card: Container,
-    message: Extract<TranscriptMessage, { kind: 'tool' }>,
-    head: string,
-    width: number,
-  ): void {
-    const running = message.status === 'running'
-    const indent = '  '
-    const contentWidth = Math.max(1, width - visibleWidth(indent) - 2)
-    const rows = [truncateToWidth(head, width, '…')]
-    const rowPrefixes = [0]
-    // The command row (kimi ShellExecution layout): the local shell card's
-    // `args` IS the raw command string (never JSON).
-    const prompt = color.shellMode('$ ')
-    rows.push(`${indent}${prompt}${truncateToWidth(color.textDim(sanitizedPhysicalLine(message.args)), contentWidth, '…')}`)
-    rowPrefixes.push(visibleWidth(indent) + visibleWidth(prompt))
-    if (running) {
-      card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
-      return
-    }
-    const body = sanitizeDisplayLog(message.result)
-    const summary = localShellOutcomeSummary(body, message.status)
-    const submission = this.localShellSubmissionOf(message)
-    const fullMarker = submission === undefined
-      ? ''
-      : submission.kind === 'uncertain' ? 'submission uncertain' : 'not submitted'
-    const shortMarker = submission === undefined
-      ? ''
-      : submission.kind === 'uncertain' ? 'uncertain' : 'not sent'
-    const marker = fullMarker !== '' && visibleWidth(fullMarker) + 3 < contentWidth ? fullMarker : shortMarker
-    const markerText = marker === '' ? '' : ` · ${marker}`
-    const markerWidth = visibleWidth(markerText)
-    const hint = this.localShellExpandHint()
-    const wantsHint = hint !== '' && summary !== '' && (localShellHasHiddenBody(body, summary) || submission !== undefined)
-    const suffixText = wantsHint ? ` (${hint} to expand)` : ''
-    const suffixWidth = suffixText === '' ? 0 : visibleWidth(suffixText)
-    // The Host outcome, the persistent submission marker and the hint share
-    // ONE physical row budget. The marker is a safety fact and never yields;
-    // the hint yields first, and the summary gets what remains.
-    const showHint = suffixText !== '' && markerWidth + suffixWidth + 8 <= contentWidth
-    const summaryBudget = Math.max(1, contentWidth - markerWidth - (showHint ? suffixWidth : 0))
-    const suffix = showHint ? color.textDim(suffixText) : ''
-    if (summary !== '' || markerText !== '') {
-      rows.push(`${indent}${truncateToWidth(color.textDim(summary), summaryBudget, '…')}${markerText === '' ? '' : color.textDim(markerText)}${suffix}`)
-      rowPrefixes.push(visibleWidth(indent))
-    }
-    card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
-  }
-
-  /** The shell card's operable expand verb for the CURRENT surface; empty
-   * when no owner can really open it (fail open, no dead hint). */
-  private localShellExpandHint(): string {
-    if (this.fullscreen !== undefined) return this.expandHint('click')
-    return this.keybindings.keyHint('app.transcript.toggleExpand') === '' ? '' : this.expandHint('fold')
-  }
-
-  private toolResultView(
-    message: Extract<TranscriptMessage, { kind: 'tool' }>,
-  ): ReturnType<ToolPresenter['result']> {
-    return this.present?.result(message.name, message.args, {
-      content: message.resultBlocks ?? [],
-      isError: message.status === 'error',
-      ...message.meta === undefined ? {} : { meta: message.meta },
-    })
-  }
-
-  /**
-   * Render one Workflow run card (PR2 plan §5/§7): the run header IS the
-   * Run disclosure owner (never a second generic fold — plan §7.1), with
-   * the REAL status pill (running/completed/failed/cancelled/interrupted).
-   * When open: the run summary line, then each phase's own disclosure —
-   * a small phase (<= 5 members) renders every member inline, a large
-   * phase renders aggregate counts + a capped abnormal preview + a
-   * `View N agents` scoped Task Viewer entry. `null` (absent) and `''`
-   * (explicit empty) phases stay distinct groups with distinct readable
-   * labels (plan §6.2). Every row is width-baked and recorded as a hit
-   * target for the fullscreen click map.
-   */
-  private renderWorkflowCard(
-    message: Extract<TranscriptMessage, { kind: 'workflow' }>,
-    width: number,
-  ): Component {
-    const card = new Container()
-    const runId = message.runId
-    const contextMember = this.searchContextMember(message)
-    const runOpen = this.workflowRunOpen(message)
-    const icon = iconPrefix('workflow', this.iconStyle)
-    const disclosure = runOpen ? '▼' : '▶'
-    const runName = sanitizedPhysicalLine(message.name)
-    const statusPill = workflowStatusPill(message.status)
-    const head = `${color.textDim(`${disclosure} ${icon}Workflow ${runName}`)} ${statusPill}`
-    const rows: string[] = []
-    const hits: Array<{ top: number; height: number; hit: WorkflowHit }> = []
-    const regions: SearchSourceRegion[] = []
-    // The visible-column spans of one row's fields (each row bakes its own
-    // prefix glyph, so the spans must be measured from the same prefix).
-    const fieldSpans = (prefix: string, label: string, status: string | undefined): { labelStart: number; labelEnd: number; statusStart: number; statusEnd: number } => {
-      const labelStart = visibleWidth(prefix)
-      const labelEnd = labelStart + visibleWidth(label)
-      if (status === undefined) return { labelStart, labelEnd, statusStart: labelEnd, statusEnd: labelEnd }
-      const statusStart = labelEnd + visibleWidth(' — ')
-      return { labelStart, labelEnd, statusStart, statusEnd: statusStart + visibleWidth(status) }
-    }
-    const pushFieldRegion = (sourceKey: string, row: number, startCol: number, endCol: number, sourceText: string): void => {
-      if (endCol > startCol) regions.push({ sourceKey, anchorRow: row, rowStart: row, rowEnd: row + 1, columns: { startCol, endCol }, sourceText })
-    }
-    const rowPrefixes: number[] = []
-    const rowKinds: Array<'content' | 'layout'> = []
-    const pushWorkflowRow = (text: string, prefix: number, kind: 'content' | 'layout' = 'content'): void => {
-      rows.push(text)
-      rowPrefixes.push(prefix)
-      rowKinds.push(kind)
-    }
-    pushWorkflowRow(truncateToWidth(head, width, '…'), 0, 'layout')
-    hits.push({ top: 0, height: 1, hit: { kind: 'run', runId } })
-    // The run header row carries the kind word, the run name and the status
-    // pill: distinct visible-column spans so each semantic field maps to its
-    // own occurrence.
-    const runHeadPrefix = `${disclosure} ${icon}`
-    const runKindStart = visibleWidth(runHeadPrefix)
-    const runKindEnd = runKindStart + visibleWidth('Workflow')
-    const runNameStart = runKindEnd + 1
-    const runNameEnd = runNameStart + visibleWidth(runName)
-    const runStatusStart = runNameEnd + 1
-    const runStatusEnd = runStatusStart + visibleWidth(statusPill)
-    pushFieldRegion('workflow-run.kind', 0, runKindStart, runKindEnd, 'workflow')
-    pushFieldRegion('workflow-run.name', 0, runNameStart, runNameEnd, message.name)
-    pushFieldRegion('workflow-run.status', 0, runStatusStart + 1, runStatusEnd - 1, message.status)
-    // The aggregate summary renders in BOTH states (plan §5.6: a compact
-    // completed run still shows `126 agents · completed` — the phases and
-    // members stay hidden, the aggregate never does).
-    const runSummary = workflowRunSummaryText(workflowStatusCounts(message.members))
-    if (runSummary !== '') {
-      pushWorkflowRow(truncateToWidth(color.textDim(`  ${runSummary}`), width, '…'), 2)
-    }
-    if (runOpen) {
-      const phases = workflowPhasePresentations(message.members)
-      for (const phase of phases) {
-        const phaseOpen = this.workflowPhaseOpen(runId, phase.key, phase)
-        const phaseDisclosure = phaseOpen ? '▼' : '▶'
-        const phaseLabel = sanitizedPhysicalLine(phase.label)
-        const countLabel = phase.members.length === 1 ? '1 agent' : `${phase.members.length} agents`
-        pushWorkflowRow(truncateToWidth(
-          `${color.textDim(`  ${phaseDisclosure} ${phaseLabel}`)} ${color.textMuted(countLabel)}`,
-          width,
-          '…',
-        ), 4)
-        hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'phase', runId, phaseKey: phase.key } })
-        const phasePrefix = `  ${phaseDisclosure} `
-        const phaseSpan = fieldSpans(phasePrefix, phaseLabel, undefined)
-        pushFieldRegion(`workflow-phase.${phase.key}`, rows.length - 1, phaseSpan.labelStart, phaseSpan.labelEnd, workflowReadablePhase(phase.members[0]!.phase))
-        if (!phaseOpen) continue
-        if (phase.mode === 'inline') {
-          // Small phase: every member in durable seq order. Only a RUNNING
-          // member is a direct navigation target (plan §9.1/§9.4 — terminal
-          // members stay visible but never cold-open from the card).
-          for (const member of phase.members) {
-            const prefix = `    ${workflowMemberMark(member.status)} `
-            const memberLabel = sanitizedPhysicalLine(member.label)
-            const memberStatus = sanitizedPhysicalLine(member.status)
-            pushWorkflowRow(truncateToWidth(
-              `${prefix}${memberLabel} — ${color.textDim(memberStatus)}`,
-              width,
-              '…',
-            ), visibleWidth(prefix))
-            const spans = fieldSpans(prefix, memberLabel, memberStatus)
-            const memberBase = `workflow-member.${phase.key}.${member.seq}`
-            pushFieldRegion(`${memberBase}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, member.label)
-            pushFieldRegion(`${memberBase}.status`, rows.length - 1, spans.statusStart, spans.statusEnd, member.status)
-            if (member.status === 'running') {
-              hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'member', runId, seq: member.seq, childId: String(member.childId) } })
-            }
-          }
-        } else {
-          // Large phase: aggregate + capped abnormal preview + scoped
-          // viewer entry — never a dynamic running top-N (plan §5.3).
-          const counts = workflowCountsText(phase.counts)
-          if (counts !== '') {
-            pushWorkflowRow(truncateToWidth(color.textDim(`    ${counts}`), width, '…'), 4)
-          }
-          for (const member of phase.anomalyPreview) {
-            const prefix = `    ${workflowMemberMark(member.status)} `
-            const memberLabel = sanitizedPhysicalLine(member.label)
-            pushWorkflowRow(truncateToWidth(`${prefix}${memberLabel}`, width, '…'), visibleWidth(prefix))
-            // The anomaly-preview row IS the visible row for that member (the
-            // context row is deliberately suppressed for previewed members).
-            // Its status text is not rendered, so only the label region exists.
-            const spans = fieldSpans(prefix, memberLabel, undefined)
-            pushFieldRegion(`workflow-member.${phase.key}.${member.seq}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, member.label)
-          }
-          if (phase.hiddenAnomalyCount > 0) {
-            pushWorkflowRow(truncateToWidth(color.textDim(`    … ${phase.hiddenAnomalyCount} more abnormal`), width, '…'), 4)
-          }
-          pushWorkflowRow(truncateToWidth(`    ${color.textDim('›')} View ${phase.members.length} agents`, width, '…'), 0, 'layout')
-          hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'phase-agents', runId, phaseKey: phase.key } })
-          // Search-only context row (plan §6.6): a member hidden by the large
-          // phase's aggregate still gets ONE visible, highlightable row while
-          // its search target is current. Normal thresholds, `View N agents`
-          // and the Task Browser are untouched; the row disappears when the
-          // target clears.
-          const context = contextMember !== undefined && contextMember.phaseKey === phase.key
-            ? message.members.find(member => member.seq === contextMember.seq)
-            : undefined
-          if (context !== undefined && !phase.anomalyPreview.some(member => member.seq === context.seq)) {
-            const prefix = `    ${color.textDim('↳')} `
-            const contextLabel = sanitizedPhysicalLine(context.label)
-            const contextStatus = sanitizedPhysicalLine(context.status)
-            pushWorkflowRow(truncateToWidth(
-              `${prefix}${contextLabel} — ${color.textDim(contextStatus)}`,
-              width,
-              '…',
-            ), visibleWidth(prefix))
-            const spans = fieldSpans(prefix, contextLabel, contextStatus)
-            const memberBase = `workflow-member.${phase.key}.${context.seq}`
-            pushFieldRegion(`${memberBase}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, context.label)
-            pushFieldRegion(`${memberBase}.status`, rows.length - 1, spans.statusStart, spans.statusEnd, context.status)
-          }
-        }
-      }
-      if (workflowRunViewAllVisible(message.members.length, phases.length)) {
-        pushWorkflowRow(truncateToWidth(`  ${color.textDim('›')} View all ${message.members.length} agents`, width, '…'), 0, 'layout')
-        hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'run-agents', runId } })
-      }
-    }
-    const workflowSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
-      if (rowKinds[index] === 'layout') {
-        return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
-      }
-      const width = visibleWidth(row)
-      return width <= rowPrefixes[index]!
-        ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
-        : { kind: 'content', spans: [{ startCol: rowPrefixes[index]!, endCol: width }], joinBefore: undefined, owner: this, row: index }
-    })
-    card.addChild(new Text(rows.join('\n'), 0, 0, undefined, workflowSelectionRows))
-    this.workflowHitsByMessage.set(message, { hits, total: rows.length })
-    this.searchSourceRegionsByMessage.set(message, regions)
-    return card
-  }
-
-  /**
-   * Render one PR-D visual tool's expanded body from the FINAL durable
-   * content. The machine line is never shown: the chart body is the numeric
-   * projection, while the SVG body always keeps the readable description and —
-   * only when the credential matches the call source and the admission gate
-   * accepts it — adds the inline raster. An explicit expansion also shows the
-   * admitted source (the ordinary long-source reading path; no new modal).
-   * @param card - the card container to fill.
-   * @param message - the visual tool row.
-   * @param explicitlyExpanded - whether the user expanded this card by hand.
-   */
-  private renderVisualToolBody(
-    card: Container,
-    message: Extract<TranscriptMessage, { kind: 'tool' }>,
-    explicitlyExpanded: boolean,
-  ): void {
-    const blocks = message.resultBlocks ?? [{ type: 'text' as const, text: message.result }]
-    const parts = visualPartsForStatus(message.status, blocks)
-    const paint = message.status === 'error' ? color.error : color.textDim
-    if (message.name === 'dsh_pi_tui_chart') {
-      if (parts.fact?.type === 'chart') {
-        card.addChild(new ChartBody(parts.fact, paint))
-        return
-      }
-      const text = parts.humanText === '' ? message.result : parts.humanText
-      if (text !== '') {
-        for (const line of text.split('\n')) card.addChild(new Text(paint(sanitizeDisplayText(line)), 0, 0))
-      }
-      return
-    }
-    if (message.name === PRESENT_VISUAL_TOOL_NAME) {
-      // The publication tool's body is its human summary line; the receipt
-      // machine block never reaches the card (C1's source-aware filter).
-      const human = humanFacingVisualResult({
-        toolName: message.name,
-        blocks: message.resultBlocks,
-        text: message.result,
-      })
-      for (const line of human.text.split('\n')) {
-        if (line !== '') card.addChild(new Text(paint(sanitizeDisplayText(line)), 0, 0))
-      }
-      return
-    }
-    // SVG: the readable description is ALWAYS visible; the drawing is an
-    // enhancement authorized by the final content, the durable call source AND
-    // a successful result. A block/error result keeps its feedback text only.
-    const authorization = authorizeSvg(message.args, blocks, message.status)
-    const detailRows = authorization.state === 'ready'
-      ? svgDetailRows(authorization.fact)
-      : parts.humanText === '' ? message.result.split('\n') : parts.humanText.split('\n')
-    for (const line of detailRows) {
-      if (line !== '') card.addChild(new Text(paint(sanitizeDisplayText(line)), 0, 0))
-    }
-    if (authorization.state === 'text') {
-      // A successful result whose credential/admission failed gets an explicit
-      // reason; an error/block already carries the policy/tool reason and must
-      // not be relabelled as a drawing failure.
-      if (message.status === 'ok') {
-        const unavailable = color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`))
-        card.addChild(new Text(unavailable, 0, 0, undefined, prefixedSelectionRows([unavailable], [2])))
-      }
-      return
-    }
-    if (this.svgRasterLoader !== undefined && this.imageTheme !== undefined) {
-      card.addChild(new SvgThumbnail(
-        authorization.fact.digest,
-        authorization.source,
-        authorization.admission.width,
-        this.svgRasterLoader,
-        this.imageTheme,
-        () => this.settleThumbnailRender(),
-        undefined,
-        this.graphics,
-        this.imageProtocolPreference,
-        authorization.admission,
-      ))
-    }
-    if (explicitlyExpanded) {
-      const sourceHead = color.textMuted('  SVG source')
-      card.addChild(new Text(sourceHead, 0, 0, undefined, layoutSelectionRowsForText(sourceHead)))
-      card.addChild(new CompactTextPreview(sanitizeDisplayText(authorization.source), 4000, '  ', true))
-    }
-  }
-
-  /**
-   * Render one PTC child's visual body as width-aware text rows. The child
-   * card keeps its own nested identity; it never borrows the parent's result.
-   * A chart child shows the same exact values/bars; an SVG child shows the
-   * description and, when expanded, the admitted source. The rows returned
-   * are the component's own wrapped row count, so the search geometry stays
-   * aligned with the painted card.
-   */
-  private renderVisualChildBody(
-    card: Container,
-    child: Extract<TranscriptMessage, { kind: 'tool' }>,
-    width: number,
-    indent: number,
-    expanded: boolean,
-  ): number {
-    const blocks = child.resultBlocks ?? [{ type: 'text' as const, text: child.result }]
-    const parts = visualPartsForStatus(child.status, blocks)
-    const lines: string[] = []
-    let thumbnail: SvgThumbnail | undefined
-    let thumbnailRows = 0
-    if (child.name === 'dsh_pi_tui_chart') {
-      if (parts.fact?.type === 'chart') {
-        lines.push(chartDisplayTitle(parts.fact), ...chartTextRows(parts.fact, Math.max(1, width - indent - 2)))
-      } else {
-        lines.push(...(parts.humanText === '' ? child.result : parts.humanText).split('\n'))
-      }
-    } else if (child.name === PRESENT_VISUAL_TOOL_NAME) {
-      // The publication tool has no drawing: its child body is the human
-      // summary, with the receipt machine block filtered by the same
-      // source-aware projection the top-level card uses.
-      const human = humanFacingVisualResult({
-        toolName: child.name,
-        blocks: child.resultBlocks,
-        text: child.result,
-      })
-      lines.push(...human.text.split('\n'))
-    } else {
-      const authorization = authorizeSvg(child.args, blocks, child.status)
-      if (authorization.state === 'ready') {
-        lines.push(...svgDetailRows(authorization.fact))
-        if (expanded) lines.push('SVG source', ...authorization.source.split('\n'))
-        // The nested card gets the SAME image enhancement as the top-level
-        // card, with a FIXED row budget: the async settle must not move the
-        // following child headers or the search geometry.
-        if (this.svgRasterLoader !== undefined && this.imageTheme !== undefined) {
-          thumbnail = new SvgThumbnail(
-            authorization.fact.digest,
-            authorization.source,
-            authorization.admission.width,
-            this.svgRasterLoader,
-            this.imageTheme,
-            () => this.settleThumbnailRender(),
-            MAX_IMAGE_ROWS + 1,
-            this.graphics,
-            this.imageProtocolPreference,
-            authorization.admission,
-          )
-          thumbnailRows = thumbnail.render(width).length
-        }
-      } else {
-        lines.push(...(parts.humanText === '' ? child.result : parts.humanText).split('\n'))
-        if (child.status === 'ok') lines.push(`Drawing unavailable — ${authorization.reason}`)
-      }
-    }
-    const text = lines.filter(line => line !== '').join('\n')
-    let rendered = thumbnailRows
-    if (text !== '') {
-      const preview = new CompactTextPreview({
-        text: sanitizeDisplayText(text),
-        maxVisualRows: Number.MAX_SAFE_INTEGER,
-        indent: ' '.repeat(indent + 2),
-        preserveBlankLines: true,
-      })
-      rendered += preview.render(width).length
-      card.addChild(preview)
-    }
-    if (thumbnail !== undefined) card.addChild(thumbnail)
-    return rendered
-  }
-
-  /**
-   * Render one expanded tool card's body. When the runner wired a presenter,
-   * the body follows the tool's own render intent (presentResult): a read
-   * card shows numbered lines plus the relativized path and total line
-   * count, a search card groups matches by file and marks truncation, a
-   * terminal card shows the output and exit status, and a diff card shows
-   * the LCS-aligned, clustered diff (capped in the default view, full when
-   * the card was explicitly expanded). Without a view the raw result text
-   * renders, diff-colored when it looks like one; a parsed Edit call whose
-   * result carried no view reuses its call-time diff so the block never
-   * collapses (kimi parity).
-   * @param card - the card container to fill.
-   * @param message - the tool message.
-   * @param explicitlyExpanded - whether the user expanded this card by hand.
-   * @param editResultView - the already-resolved Edit/Apply patch result view, if any.
-   * @param editDiffs - the effective Edit/Apply patch diff selected by the outer card.
-   * @param patchLocationsCount - distinct touched paths of an apply_patch call.
-   * @param patchStopped - whether an apply_patch result is partially applied.
-   */
-  private renderToolBody(
-    card: Container,
-    message: Extract<TranscriptMessage, { kind: 'tool' }>,
-    explicitlyExpanded: boolean,
-    editResultView: ReturnType<ToolPresenter['result']>,
-    editDiffs: readonly FileDiff[] | undefined,
-    patchLocationsCount: number,
-    patchStopped: boolean,
-  ): void {
-    // LOCAL `!`/`!!` shell cards render their own expanded body (plan
-    // §5.1): the `$ command` row (the card's `args` IS the raw command
-    // string, never JSON) plus the retained buffer — while running that is
-    // the live bounded tail, once settled the final output. No presenter,
-    // no diff, no image pipeline applies to a local run.
-    if (isLocalShellCard(message)) {
-      this.addTerminalCommandRow(card, sanitizeDisplayText(message.args), '$ ')
-      if (message.result !== '') {
-        addContiguousTextRows(card, sanitizeDisplayLog(message.result).split('\n').map(line => color.textDim(line)))
-      }
-      return
-    }
-    const timelineReceipt = message.status === 'ok' ? parseTimelineReceipt(message.meta) : undefined
-    if (timelineReceipt !== undefined) {
-      addContiguousTextRows(
-        card,
-        timelineReceiptBodyLines(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())
-          .map(line => color.textDim(sanitizeDisplayText(line))),
-      )
-      return
-    }
-
-    const action = compactToolPresentation(message.name, message.args, message.result, {
-      isError: message.status === 'error',
-      ...(message.error === undefined ? {} : { error: message.error }),
-    })
-    if (action !== undefined && message.name !== 'terminal_send') {
-      // Action bodies are semantic too: send/interrupt cards never expose a
-      // delivery receipt, while list_agents keeps the historical snapshot.
-      const lines = compactToolExpandedLines(message.name, message.args, message.result, {
-        isError: message.status === 'error',
-        ...(message.error === undefined ? {} : { error: message.error }),
-      }) ?? []
-      for (const [index, line] of lines.entries()) {
-        const displayLine = sanitizeDisplayText(line)
-        const styled = message.status === 'error' && action.result !== undefined && index === lines.length - 1
-          ? color.error(displayLine)
-          : color.textDim(displayLine)
-        // Reuse the live width-aware wrapper for expanded payload lines too:
-        // long coordination text keeps its two-cell continuation indent, and
-        // original blank lines (paragraph breaks) stay visible.
-        card.addChild(new CompactTextPreview(styled, Number.MAX_SAFE_INTEGER, '  ', true))
-      }
-      return
-    }
-    if (action !== undefined && message.name === 'terminal_send') {
-      // terminal_send may also have a dedicated result presenter. Its sent
-      // text belongs above that existing terminal output; do not replace the
-      // output/exit-code path merely to make the payload visible.
-      if (action.payload !== undefined && action.payload !== '') {
-        for (const line of sanitizeDisplayText(action.payload).split('\n')) {
-          card.addChild(new CompactTextPreview(color.textDim(line), Number.MAX_SAFE_INTEGER, '  ', true))
-        }
-      }
-      if (message.status === 'running') return
-      if (message.status === 'error') {
-        if (action.result !== undefined) card.addChild(new CompactTextPreview(color.error(sanitizeDisplayText(action.result)), Number.MAX_SAFE_INTEGER, '  ', true))
-        return
-      }
-    }
-    // Workflow run cards are their own semantic kind and render through
-    // renderWorkflowCard — they never reach the generic tool body.
-    // Running: surface the pending call's salient raw input when the tool
-    // offered one (e.g. a background job id); edit/write calls render their
-    // call-time diff (old_string → new_string / the written content) right
-    // away instead of an empty body.
-    const isPatchEdit = message.name === 'edit' || message.name === 'apply_patch'
-    if (patchStopped) {
-      card.addChild(new Text(color.warning('  Stopped — patch partially applied'), 0, 0))
-    }
-    if (message.status === 'running') {
-      // A subagent-family call with an explicit model/provider override
-      // shows it immediately (subagentModelDisplay renders nothing when the
-      // call carries no override — official subagent calls stay unchanged).
-      const modelLine = subagentModelDisplay(message.name, message.args)
-      if (modelLine !== undefined) card.addChild(new Text(color.textDim(sanitizeDisplayText(modelLine)), 0, 0))
-      if (isPatchEdit && editDiffs !== undefined && editDiffs.length > 0) {
-        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount)
-        return
-      }
-      const callView = isPatchEdit ? undefined : this.present?.call(message.name, message.args)
-      if (callView !== undefined) {
-        if (!isPatchEdit && callView.card === 'diff' && callView.diffs.length > 0) {
-          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount)
-          return
-        }
-        // A terminal call (bash/pwsh) shows its command row right away (the
-        // tool's own presentCall carries it as the card title), so an
-        // expanding card never loses the command while it runs.
-        if (callView.card === 'terminal') {
-          this.addTerminalCommandRow(card, callView.title, shellPrompt(message.name))
-          return
-        }
-        if (callView.card === 'generic' && (callView.rawInput !== undefined || (callView.content?.length ?? 0) > 0)) {
-          // Keep the command row above the presenter's raw input (a no-op
-          // for non-terminal tools, so generic cards are unchanged).
-          this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
-          if (callView.rawInput !== undefined) {
-            for (const line of genericRawInputLines(message.name, callView.rawInput)) {
-              card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
-            }
-          }
-          // UI-facing content blocks (plan/exit_plan_mode carry the plan
-          // body here): text blocks render verbatim, others as pretty JSON.
-          for (const block of callView.content ?? []) {
-            if (block.type === 'text') card.addChild(new Text(color.textDim(sanitizeDisplayText(block.text)), 0, 0))
-            else card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
-          }
-          return
-        }
-      }
-      // No presenter view (or no presenter-specific case): bash/pwsh still
-      // surface the command from the raw args (the folded card's preview
-      // source), so the expanded card keeps the command row in every wiring.
-      this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
-      return
-    }
-    // The reviewed PLAN BODY lives in the CALL arguments for the WHOLE life of
-    // an official exit_plan_mode card: the settled result is the review
-    // OUTCOME, never a replacement for the plan. Render the call view body
-    // here as well (then continue to the ordinary settled result), so the
-    // Transcript stays the ONE long-term reading entry after approval,
-    // dismissal, a failed delivery and a replayed Session — Direct
-    // presentCall and the Remote Client presenter alike.
-    if (message.name === 'exit_plan_mode') {
-      const callView = this.present?.call(message.name, message.args)
-      if (callView !== undefined && callView.card === 'generic' && (callView.content?.length ?? 0) > 0) {
-        for (const block of callView.content ?? []) {
-          if (block.type === 'text') card.addChild(new Text(color.textDim(sanitizeDisplayText(block.text)), 0, 0))
-          else card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
-        }
-      }
-    }
-    // A settled ask_user_question renders its answered-count summary, never
-    // the raw `{"answers":[…]}` JSON the tool's render text carries (Web
-    // AskQuestionRow parity — the questions themselves were already shown in
-    // the question flow, so the card only summarizes the outcome). A
-    // cancelled/aborted flow shows the structured error identity instead.
-    // This branch precedes the empty-result early return so a cancelled flow
-    // (which carries an error and an empty result) still renders its verdict.
-    if (message.name === 'ask_user_question') {
-      // M3-3B: the authoritative settled batch (a late answer) outranks the
-      // call's own recorded result, which for a timed-out call is the
-      // timeout payload rather than the answer.
-      const answerText = this.questionAnswerText(message)
-      const authoritative = answerText !== message.result
-      if (message.error !== undefined && !authoritative) {
-        card.addChild(new Text(color.textDim(sanitizeDisplayText(`${message.error.name}: ${message.error.code}`)), 0, 0))
-        return
-      }
-      const summary = message.status === 'ok' || authoritative ? askAnswersSummary(answerText) : undefined
-      if (summary !== undefined) {
-        card.addChild(new Text(color.textDim(sanitizeDisplayText(summary)), 0, 0))
-        // The expanded card carries the actual answers, one line per
-        // question (`● id → answer`; skipped questions dimmed) — the
-        // count alone would leave the user unable to recall their choices
-        // once the question flow closed.
-        const answerLines = askAnswersLines(answerText)
-        if (answerLines !== undefined) {
-          for (const line of answerLines) {
-            const answerLine = sanitizeDisplayText(line.text)
-            const row = `  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`
-            card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
-          }
-        }
-        return
-      }
-      // Unparseable or failed: fall through to the generic presentation.
-    }
-    // A settled goal tool (get_goal/create_goal/update_goal) renders its
-    // `{"goal":…}` result as field lines (`● objective: …`, `● phase: … ·
-    // revision N`, …), never the raw JSON the tool's render text carries.
-    // A cancelled/aborted call shows the structured error identity instead.
-    if (GOAL_TOOL_NAMES.has(message.name)) {
-      if (message.error !== undefined) {
-        card.addChild(new Text(color.textDim(sanitizeDisplayText(`${message.error.name}: ${message.error.code}`)), 0, 0))
-        return
-      }
-      const goalLines = message.status === 'ok' ? goalResultLines(message.result) : undefined
-      if (goalLines !== undefined) {
-        for (const line of goalLines) {
-          card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
-        }
-        return
-      }
-      // Unparseable or failed: fall through to the generic presentation.
-    }
-    const emptyResult = message.result === '' && (message.resultBlocks?.length ?? 0) === 0
-    // Edit presentation metadata can carry the entire structured diff even
-    // when the model-facing result text is empty; resolve that view before
-    // falling through to the generic empty-result behavior.
-    if (emptyResult && !isPatchEdit) return
-    // A settled subagent-family call keeps its model/provider line above the
-    // result (only when the call args carried an explicit override).
-    const settledModelLine = subagentModelDisplay(message.name, message.args)
-    if (settledModelLine !== undefined) card.addChild(new Text(color.textDim(sanitizeDisplayText(settledModelLine)), 0, 0))
-    const resultView = isPatchEdit && message.status === 'ok'
-      ? editResultView?.card === 'diff' ? editResultView : undefined
-      : this.toolResultView(message)
-    // A dedicated terminal presenter, when available, remains authoritative
-    // for output and exit status. An error Edit's result is an attempted
-    // change, not an applied result, so every result view follows the
-    // call-time fallback below.
-    const ignoreEditErrorResult = isPatchEdit
-      && message.status === 'error'
-      && resultView !== undefined
-    if (resultView !== undefined && !ignoreEditErrorResult) {
-      switch (resultView.card) {
-        case 'read': {
-          const readRows: string[] = []
-          const readPrefixes: number[] = []
-          for (const line of resultView.lines) {
-            const prefix = `  ${line.number} │ `
-            readRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
-            readPrefixes.push(visibleWidth(prefix))
-          }
-          addContiguousTextRows(card, readRows, readPrefixes)
-          const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(resultView.path, this.workspaceRoot))}`)
-          const totalRow = color.textMuted(`  total lines: ${resultView.totalLines}`)
-          card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
-          card.addChild(new Text(totalRow, 0, 0, undefined, layoutSelectionRowsForText(totalRow)))
-          return
-        }
-        case 'search': {
-          if (resultView.shape === 'matches') {
-            for (const file of resultView.files) {
-              const fileRow = color.textMuted(`  ${sanitizeDisplayText(relativizeToCwd(file.path, this.workspaceRoot))}`)
-              card.addChild(new Text(fileRow, 0, 0, undefined, layoutSelectionRowsForText(fileRow)))
-              for (const match of file.matches) {
-                const prefix = `    ${match.lineNumber} │ `
-                const row = color.textDim(`${prefix}${sanitizeDisplayText(match.line)}`)
-                card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [visibleWidth(prefix)])))
-              }
-            }
-            if (resultView.truncated) {
-              const row = color.textMuted(`  … truncated — ${resultView.total} total matches`)
-              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
-            }
-          } else {
-            for (const path of resultView.paths) {
-              const row = color.textDim(`  ${sanitizeDisplayText(relativizeToCwd(path, this.workspaceRoot))}`)
-              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
-            }
-            if (resultView.truncated) {
-              const row = color.textMuted(`  … truncated — ${resultView.total} total paths`)
-              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
-            }
-          }
-          return
-        }
-        case 'terminal': {
-          // The result view carries output + exit only; the command comes
-          // from the raw args (kimi ShellExecution parity: the command row
-          // stays visible when the card expands).
-          this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
-          if (resultView.output !== undefined && resultView.output !== '') {
-            addContiguousTextRows(card, sanitizeDisplayLog(resultView.output).split('\n').map(line => color.textDim(line)))
-          }
-          const exit = resultView.exitCode !== undefined
-            ? `[exit ${resultView.exitCode}]`
-            : resultView.signal !== undefined
-              ? `[signal ${resultView.signal}]`
-              : ''
-          const exitText = color.textDim(exit)
-          if (exit !== '') card.addChild(new Text(exitText, 0, 0, undefined, layoutSelectionRowsForText(exitText)))
-          return
-        }
-        case 'diff': {
-          this.renderDiffBody(card, resultView.diffs, explicitlyExpanded, message.name, patchLocationsCount)
-          return
-        }
-        case 'web': {
-          // Web WebBlock parity: the structured retrieval (search sources /
-          // fetch URL + status) replaces the raw result text.
-          for (const line of webCardLines(resultView)) {
-            card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
-          }
-          return
-        }
-        case 'generic': {
-          // A generic result view with UI-facing content (plan review) shows
-          // that content instead of the raw model-facing result text. Image
-          // blocks render as thumbnails in order (round-4 finding 1) — the
-          // same ordered renderer the no-presenter fallback uses; a
-          // text-only generic view keeps the EXACT legacy per-block loop
-          // (round-5 finding 3).
-          //
-          // Call presentation stays: a BACKGROUND bash/pwsh settles into a
-          // generic "started background job …" result, so the expanded card
-          // must keep the `$ command` row above it (call and result are two
-          // stages, never substitutes — the 2026-08-22 plan). No-op for
-          // every non-terminal tool (terminalCommand returns '').
-          this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
-          const content = resultView.content ?? []
-          if (content.length > 0) {
-            const hasImages = content.some(block => block.type === 'image')
-            let imageIndex = 0
-            if (hasImages && this.imageLoader !== undefined && this.imageTheme !== undefined) {
-              let buffer = ''
-              const flush = (): void => {
-                if (buffer !== '') {
-                  card.addChild(new Text(color.textDim(sanitizeDisplayText(buffer)), 0, 0))
-                  buffer = ''
-                }
-              }
-              for (const block of content) {
-                if (block.type === 'text') {
-                  buffer += block.text
-                } else if (block.type === 'image') {
-                  flush()
-                  // The ordinal is the image block's SOURCE rank (all image
-                  // blocks reserve a rank), never "the Nth thumbnail".
-                  card.addChild(this.imageThumbnail(
-                    block.attachment as ImageAttachmentRefLike,
-                    message,
-                    imageIndex,
-                    this.occurrenceCollapsedRef(message, imageIndex),
-                  ))
-                  imageIndex += 1
-                } else {
-                  // Known process blocks keep their legacy JSON form;
-                  // file and unknown blocks use their bounded presentation,
-                  // interleaved in order.
-                  flush()
-                  card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
-                }
-              }
-              flush()
-            } else {
-              for (const block of content) {
-                if (block.type === 'text') card.addChild(new Text(color.textDim(sanitizeDisplayText(block.text)), 0, 0))
-                else {
-                  if (block.type === 'image') {
-                    this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-                    imageIndex += 1
-                  }
-                  card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
-                }
-              }
-            }
-            return
-          }
-          break
-        }
-        default:
-          break
-      }
-    }
-    // No completed view (e.g. replay metadata absent): an Edit reuses its
-    // parsed call-time diff, so the block shown while running stays put
-    // instead of accepting a second presenter source or collapsing to raw
-    // text (kimi parity).
-    if (resultView === undefined || ignoreEditErrorResult) {
-      if (isPatchEdit && editDiffs !== undefined && editDiffs.length > 0) {
-        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount)
-        return
-      }
-      if (!isPatchEdit) {
-        const callView = this.present?.call(message.name, message.args)
-        if (callView !== undefined && callView.card === 'diff' && callView.diffs.length > 0) {
-          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount)
-          return
-        }
-      }
-    }
-    if (emptyResult) return
-    // The visual tools: the FINAL durable content is the admission source. The
-    // chart draws from its machine line; the SVG draws only when the credential
-    // matches the call source and the source passes admission; the publication
-    // tool paints only its human summary.
-    if (isVisualToolName(message.name)) {
-      this.renderVisualToolBody(card, message, explicitlyExpanded)
-      return
-    }
-    // Generic fallback: the raw result text dimmed (diffs keep their own
-    // + / − colors, which already distinguish them from assistant output).
-    // A read card without a presenter still renders its envelope as numbered
-    // lines (never the raw XML); a merged group card renders one tree row per
-    // file (kimi ReadGroup parity).
-    if (message.name === 'read') {
-      const envelopes = parseReadEnvelopes(message.result)
-      if (envelopes.length > 0) {
-        if (envelopes.length === 1) {
-          const envelope = envelopes[0] as (typeof envelopes)[number]
-          const envelopeRows: string[] = []
-          const envelopePrefixes: number[] = []
-          for (const line of envelope.lines) {
-            const prefix = `  ${line.number} │ `
-            envelopeRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
-            envelopePrefixes.push(visibleWidth(prefix))
-          }
-          addContiguousTextRows(card, envelopeRows, envelopePrefixes)
-          if (envelope.path !== '') {
-            const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
-            card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
-          }
-          if (envelope.totalLines !== undefined) {
-            const totalRow = color.textMuted(`  total lines: ${envelope.totalLines}`)
-            card.addChild(new Text(totalRow, 0, 0, undefined, layoutSelectionRowsForText(totalRow)))
-          }
-        } else {
-          envelopes.forEach((envelope, index) => {
-            const branch = index === envelopes.length - 1 ? '└─' : '├─'
-            const count = envelope.totalLines ?? (envelope.lines.length > 0 ? envelope.lines.length : undefined)
-            const treeRow = color.textDim(
-              `  ${branch} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}${count === undefined ? '' : ` · ${count} lines`}`,
-            )
-            card.addChild(new Text(treeRow, 0, 0, undefined, layoutSelectionRowsForText(treeRow)))
-          })
-        }
-        return
-      }
-      // Malformed read result on a SUCCESSFUL call: render nothing rather
-      // than the raw envelope (an error call falls through to the error
-      // text below, which is not an envelope).
-      if (message.status === 'ok') return
-    }
-    if (message.name === 'skill') {
-      // Without a presenter (replay edge), the skill instruction envelope
-      // renders its instructions body + name, never the raw XML.
-      const envelope = parseSkillEnvelope(message.result)
-      if (envelope !== undefined) {
-        const skillHead = color.textMuted(`  skill: ${sanitizeDisplayText(envelope.name)}`)
-        card.addChild(new Text(skillHead, 0, 0, undefined, layoutSelectionRowsForText(skillHead)))
-        addContiguousTextRows(card, sanitizeDisplayText(envelope.instructions).split('\n').map(line => color.textDim(line)))
-        return
-      }
-      if (message.status === 'ok') return
-    }
-    if (message.name === 'read_image') {
-      // Without a presenter, the image envelope renders its summary + path,
-      // never the raw XML; the image payload block is never dumped as JSON
-      // (resultTextLines projects image blocks to a placeholder). With the
-      // image pipeline wired, the RESULT image blocks render as thumbnails
-      // below the summary (the envelope summary + the actual pixels).
-      const envelope = parseImageEnvelope(message.result)
-      if (envelope !== undefined) {
-        const summaryRow = color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`)
-        const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
-        card.addChild(new Text(summaryRow, 0, 0, undefined, prefixedSelectionRows([summaryRow], [2])))
-        card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
-        this.renderResultImageBlocks(card, message.resultBlocks, message)
-        return
-      }
-      if (message.status === 'ok') {
-        this.renderResultImageBlocks(card, message.resultBlocks, message)
-        return
-      }
-    }
-    if (message.name === 'write') {
-      // Without a presenter (replay edge), the write confirmation envelope
-      // renders its verb + path, never the raw XML (read-card rule).
-      const envelope = parseWriteEnvelope(message.result)
-      if (envelope !== undefined) {
-        const writeRow = color.textDim(
-          `  ${sanitizeDisplayText(envelope.verb)} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`,
-        )
-        card.addChild(new Text(writeRow, 0, 0, undefined, prefixedSelectionRows([writeRow], [2])))
-        return
-      }
-      if (message.status === 'ok') return
-    }
-    if (isDiffResult(message.name, message.result)) {
-      // A captured terminal stream keeps its whitelisted SGR: the source is
-      // already projected under the LOG policy, so the diff colorizer must not
-      // re-apply the plain policy (that would strip the safe colors).
-      const terminal = TERMINAL_RESULT_TOOLS.has(message.name)
-      const diffSource = terminal ? sanitizeDisplayLog(message.result) : sanitizeDisplayText(message.result)
-      addContiguousTextRows(card, renderDiffLines(diffSource, terminal))
-    } else {
-      // Bash/pwsh keep the `$ command` row above the raw output even
-      // without a presenter (the folded card's preview source).
-      this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
-      // With result blocks available, render with the Web's resultText
-      // semantics (text verbatim, non-text as pretty JSON); otherwise the
-      // joined text is the only material. Result IMAGE blocks render as
-      // inline thumbnails in order when the image pipeline is wired (plan
-      // M11: covers read-image, MCP image results, screenshot tools).
-      const blocks = message.resultBlocks ?? []
-      const hasResultImages = blocks.some(block => block.type === 'image')
-      let imageIndex = 0
-      if (hasResultImages && this.imageLoader !== undefined && this.imageTheme !== undefined) {
-        let buffer = ''
-        const flush = (): void => {
-          if (buffer !== '') {
-            card.addChild(new Text(color.textDim(sanitizeDisplayText(buffer)), 0, 0))
-            buffer = ''
-          }
-        }
-        for (const block of blocks) {
-          if (block.type === 'text') {
-            buffer += block.text
-          } else if (block.type === 'image') {
-            flush()
-            // The ordinal is the image block's SOURCE rank among all result
-            // image blocks, never "the Nth rendered thumbnail".
-            card.addChild(this.imageThumbnail(
-              block.attachment as ImageAttachmentRefLike,
-              message,
-              imageIndex,
-              this.occurrenceCollapsedRef(message, imageIndex),
-            ))
-            imageIndex += 1
-          } else {
-            // Known process blocks keep their legacy JSON form; file and
-            // unknown blocks use their bounded presentation, in order.
-            flush()
-            card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
-          }
-        }
-        flush()
-      } else {
-        // Loader-less host: keep the image blocks as metadata-only viewer
-        // candidates (never a read) and render the bounded text projection.
-        for (const block of blocks) {
-          if (block.type === 'image') {
-            this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-            imageIndex += 1
-          }
-        }
-        const project = TERMINAL_RESULT_TOOLS.has(message.name) ? sanitizeDisplayLog : sanitizeDisplayText
-        if (blocks.length > 0) {
-          // Keep actual block records independent: a text block is the one
-          // contiguous run; process/file/image/unknown records render as their
-          // original single Text entries. Every block projects to at least one
-          // record, so no zero-record fallback exists on this branch.
-          for (const block of blocks) {
-            const records = resultTextLines([block])
-            if (block.type === 'text') {
-              addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
-            } else {
-              for (const line of records) card.addChild(new Text(color.textDim(project(line)), 0, 0))
-            }
-          }
-        } else {
-          card.addChild(new Text(color.textDim(project(message.result)), 0, 0))
-        }
-      }
-    }
-  }
-
-  /** Append the result's IMAGE blocks as thumbnails (any tool card that
-   * returns images but has its own summary path — read_image today, MCP
-   * image results and screenshot tools next). Each thumbnail carries its
-   * SOURCE image ordinal and the same per-occurrence collapse owner user/
-   * assistant images use (Image UX PR2). Without a loader the blocks still
-   * register as metadata-only viewer candidates — never a read. */
-  private renderResultImageBlocks(
-    card: Container,
-    blocks: readonly import('@deepseek-ai/dsh-llm').ContentBlock[] | undefined,
-    message: TranscriptMessage,
-  ): void {
-    if (blocks === undefined) return
-    let imageIndex = 0
-    for (const block of blocks) {
-      if (block.type !== 'image') continue
-      if (this.imageLoader !== undefined && this.imageTheme !== undefined) {
-        card.addChild(this.imageThumbnail(
-          block.attachment as ImageAttachmentRefLike,
-          message,
-          imageIndex,
-          this.occurrenceCollapsedRef(message, imageIndex),
-        ))
-      } else {
-        this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
-      }
-      imageIndex += 1
-    }
-  }
-
-  /**
-   * Fill a tool card with a diff body: LCS-aligned clustered lines, capped
-   * at {@link DIFF_PREVIEW_LINES} in the default recent-turn view and full
-   * when the card was explicitly expanded (kimi parity).
-   * @param card - the card container to fill.
-   * @param diffs - the diff hunks.
-   * @param explicitlyExpanded - explicit expansion disables the cap.
-   * @param toolName - selects Edit's outer-card header ownership.
-   * @param patchLocationsCount - distinct touched paths of an apply_patch call.
-   */
-  private renderDiffBody(
-    card: Container,
-    diffs: readonly FileDiff[],
-    explicitlyExpanded: boolean,
-    toolName: string,
-    patchLocationsCount = 0,
-  ): void {
-    for (const row of renderDiffViewRows(diffs, this.workspaceRoot, {
-      maxLines: explicitlyExpanded ? undefined : DIFF_PREVIEW_LINES,
-      headerMode: toolName === 'apply_patch'
-        ? diffs.length === 1 && patchLocationsCount <= 1 ? 'none' : 'full'
-        : toolName === 'edit'
-          ? diffs.length === 1 ? 'none' : 'stats-only'
-          : 'full',
-    })) {
-      card.addChild(new Text(
-        row.line,
-        0,
-        0,
-        undefined,
-        row.kind === 'layout'
-          ? layoutSelectionRowsForText(row.line)
-          : prefixedSelectionRows([row.line], [row.prefixWidth]),
-      ))
-    }
   }
 
   /** Request a render on the active screen. Public so in-place submenu
@@ -26968,7 +24180,6 @@ export class TuiApp {
 }
 
 // Style helpers from the terminal theme runtime's token functions.
-import { toolRowProjectsImages } from './tui/tsp/transcript-view.ts'
 import { HostProcessTerminal } from './tui/terminal/process-terminal.ts'
 import { color } from './tui/theme/runtime.ts'
 

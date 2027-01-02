@@ -58,6 +58,7 @@ import {
   STARTUP_REMOTE_COMPOSITION_RULE,
   staticImportCandidates,
   TUI_APP_HOSTED_OVERLAY_TARGETS,
+  TUI_APP_TRANSCRIPT_RENDERER_TARGETS,
 } from '../../scripts/application-architecture-gate.mjs'
 
 /** One synthetic source entry; `findViolations` only needs rel + source. */
@@ -1287,6 +1288,121 @@ test('tui-app must not import the hosted overlay modules migrated out of the fac
     ['app/bootstrap.ts', target => `../${target}`],
   ]
   for (const target of hostedOverlayTargets) {
+    for (const [file, specifierFor] of scopedImporters) {
+      const specifier = specifierFor(target)
+      assert.equal(resolveRelativeImport(file, specifier), target)
+      for (const source of [
+        `import { value } from '${specifier}'\n`,
+        `import type { Value } from '${specifier}'\n`,
+        `const load = () => import('${specifier}')\n`,
+      ]) {
+        assert.deepEqual(
+          findViolations([entry(file, source), ...targetStubs]),
+          [],
+          `${file} importing ${target} must not trigger ${RULE}`,
+        )
+      }
+    }
+  }
+})
+
+test('tui-app must not import the transcript renderer modules migrated out of the facade (Phase 2A)', () => {
+  const RULE = 'tui-app-imports-transcript-renderers'
+  const config = ARCHITECTURE_RULES.find(candidate => candidate.id === RULE)
+  assert.ok(config, `${RULE} rule must be registered`)
+  const transcriptRendererTargets = [
+    'tui/components/media/svg-thumbnail.ts',
+    'tui/components/media/file-attachment.ts',
+    'tui/components/transcript/diff.ts',
+    'tui/components/transcript/chart-body.ts',
+    'tui/components/transcript/visual-assistant-body.ts',
+    'tui/components/transcript/compact-text-preview.ts',
+  ]
+  assert.equal(transcriptRendererTargets.length, 6)
+  assert.deepEqual([...TUI_APP_TRANSCRIPT_RENDERER_TARGETS].sort(), [...transcriptRendererTargets].sort())
+  // The rule governs the composition root only, never the migrated renderer
+  // owners or any other src module.
+  assert.equal(config.applies('tui-app.ts'), true)
+  assert.equal(config.applies('tui-app-extra.ts'), false)
+  assert.equal(config.applies('tui/surface/transcript/message-renderer.ts'), false)
+  assert.equal(config.applies('tui/surface/transcript/tool-body-renderer.ts'), false)
+  assert.equal(config.applies('tui/surface/transcript/index.ts'), false)
+
+  const targetStubs = transcriptRendererTargets.map(target => entry(target, 'export const value = 1\nexport type Value = 1\n'))
+
+  // Every migrated module is rejected from `src/tui-app.ts` under every
+  // spelling the gate canonicalizes onto its on-disk source.
+  const spellings = [
+    [specifier => `import { value } from '${specifier}'\n`, 'static import'],
+    [specifier => `import '${specifier}'\n`, 'side-effect import'],
+    [specifier => `import type { Value } from '${specifier}'\n`, 'type-only import'],
+    [specifier => `export { value } from '${specifier}'\n`, 're-export'],
+    [specifier => `const load = () => import('${specifier}')\n`, 'literal value dynamic import'],
+    [specifier => `const load = () => import(\`${specifier}\`)\n`, 'template value dynamic import'],
+  ]
+  for (const target of transcriptRendererTargets) {
+    const base = `./${target}`
+    const variants = [
+      [base, '.ts spelling'],
+      [base.replace(/\.ts$/, '.js'), 'emitted .js spelling'],
+      [base.replace(/\.ts$/, ''), 'extension-less spelling'],
+    ]
+    for (const [specifier, variant] of variants) {
+      for (const [buildSource, form] of spellings) {
+        const violations = findViolations([entry('tui-app.ts', buildSource(specifier)), ...targetStubs])
+        assert.equal(violations.length, 1, `${target} (${variant}, ${form}) must be rejected exactly once`)
+        assert.equal(violations[0].rule, RULE)
+        assert.equal(violations[0].file, 'tui-app.ts')
+        assert.equal(violations[0].line, 1)
+      }
+    }
+  }
+
+  // Modules deliberately retained for later phases stay importable from the
+  // facade, and the rule matches exact migrated paths rather than name
+  // prefixes. `assistant-markdown-source-proof.ts` is the assistant Markdown
+  // owner retained with the image-thumbnail / receipt-presentation /
+  // local-shell-card modules for later phases.
+  const retainedTargets = [
+    'tui/components/media/image-thumbnail.ts',
+    'tui/timeline/receipt-presentation.ts',
+    'tui/components/transcript/local-shell-card.ts',
+    'tui/components/transcript/assistant-markdown-source-proof.ts',
+    'tui/components/transcript/compact-text-preview-extra.ts',
+    'tui/components/transcript/diff-projection.ts',
+    'tui/components/media/svg-thumbnail-extra.ts',
+    'tui/surface/transcript/index.ts',
+  ]
+  const retainedStubs = retainedTargets.map(target => entry(target, 'export const value = 1\nexport type Value = 1\n'))
+  for (const target of retainedTargets) {
+    assert.equal(resolveRelativeImport('tui-app.ts', `./${target}`), target)
+    for (const source of [
+      `import { value } from './${target}'\n`,
+      `import type { Value } from './${target}'\n`,
+      `export { value } from './${target}'\n`,
+      `const load = () => import('./${target}')\n`,
+      `const load = () => import(\`./${target}\`)\n`,
+      `import { value } from './${target.replace(/\.ts$/, '.js')}'\n`,
+      `import { value } from './${target.replace(/\.ts$/, '')}'\n`,
+    ]) {
+      assert.deepEqual(
+        findViolations([entry('tui-app.ts', source), ...retainedStubs]),
+        [],
+        `${source.trim()} must stay allowed from the facade`,
+      )
+    }
+  }
+
+  // The migrated renderer owners and other src modules may import the
+  // migrated component modules without tripping this facade lock, in static,
+  // type-only and literal-dynamic spellings.
+  const scopedImporters = [
+    ['tui/surface/transcript/message-renderer.ts', target => `../../${target.replace(/^tui\//, '')}`],
+    ['tui/surface/transcript/tool-body-renderer.ts', target => `../../${target.replace(/^tui\//, '')}`],
+    ['tui/surface/overlays/example-host.ts', target => `../../${target.replace(/^tui\//, '')}`],
+    ['app/bootstrap.ts', target => `../${target}`],
+  ]
+  for (const target of transcriptRendererTargets) {
     for (const [file, specifierFor] of scopedImporters) {
       const specifier = specifierFor(target)
       assert.equal(resolveRelativeImport(file, specifier), target)
